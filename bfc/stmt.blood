@@ -307,11 +307,18 @@ fn overlaps(a: Ast, mut g: Gen, r0: u32, l: u32, strict: bool) -> bool fails { B
         }
     }
     let views = strict || (a.k(r) == .Call && a.k(a.kid(r, 0)) == .Name && (a.s(a.kid(r, 0)) == "transpose" || a.s(a.kid(r, 0)) == "reshape"))
-    for x in if a.k(r) == .Call { a.rest(r, 1) } else { operands(a, r) } { if overlaps(a, mut g, x, l, views)? { return true } }
+    for x in if a.k(r) == .Call { actuals(a, r) } else { operands(a, r) } { if overlaps(a, mut g, x, l, views)? { return true } }
     false
 }
 
 /// Children of an expression, without the alternative reading of a user-definable operator.
+/// The arguments of a call, and the object it is bound to.
+fn actuals(a: Ast, e: u32) -> Vec<u32> {
+    let xs = a.rest(e, 1)
+    let b = a.kid(e, 0)
+    if a.k(b) == .Comp { xs.push(a.kid(b, 0)) }
+    xs
+}
 fn operands(a: Ast, e: u32) -> Vec<u32> {
     let ks = a.rest(e, 0)
     ks.truncate(if a.k(e) == .Bin { 2 } else if a.k(e) == .Un { 1 } else { ks.len() })
@@ -1168,8 +1175,10 @@ fn call_stmt(a: Ast, mut g: Gen, e: u32) fails { Bad } {
     if g.ret(p).ty.b != .None { fail bad(a, e, "'${a.s(b)}' is a function, not a subroutine") }
     let r: u32 = 0
     let lead: u32 = 0
+    let xs = a.rest(e, 1)
+    if h is .Bound(_) { xs.push(a.kid(b, 0)) } // the passed object
     if g.procs[p.to_u64()].elemental {
-        for x0 in a.rest(e, 1) {
+        for x0 in xs {
             let x = if a.k(x0) == .Kw { a.kid(x0, 0) } else { x0 }
             let t = ty_of(a, mut g, x)?
             if t.r > r {
@@ -1182,11 +1191,11 @@ fn call_stmt(a: Ast, mut g: Gen, e: u32) fails { Bad } {
         let _ = call(a, mut g, e, p, [])?
         return
     }
-    for x0 in a.rest(e, 1) {
+    for x0 in xs {
         let x = if a.k(x0) == .Kw { a.kid(x0, 0) } else { x0 }
         if ty_of(a, mut g, x)?.r == 0 { continue }
         let clash = false
-        for y0 in a.rest(e, 1) {
+        for y0 in xs {
             let y = if a.k(y0) == .Kw { a.kid(y0, 0) } else { y0 }
             if y == x || !is_designator(a, mut g, y)? || !writes(a, g, e, p, y0) || writes(a, g, e, p, x0) { continue }
             if overlaps(a, mut g, x, y, false)? { clash = true }

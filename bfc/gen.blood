@@ -1020,7 +1020,9 @@ fn type_expr(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
                     let r = g.ret(p)
                     if r.ty.b == .None { fail bad(a, e, "subroutine '${g.procs[p.to_u64()].name}' used as a function") }
                     if g.procs[p.to_u64()].elemental {
-                        for x in a.rest(e, 1) {
+                        let xs = a.rest(e, 1)
+                        if h is .Bound(_) { xs.push(a.kid(a.kid(e, 0), 0)) } // the passed object
+                        for x in xs {
                             let y = if a.k(x) == .Kw { a.kid(x, 0) } else { x }
                             let q = ty_of(a, mut g, y)?.r
                             if q > r.r { r = TR { ty: r.ty, r: q } }

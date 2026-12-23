@@ -166,6 +166,7 @@ pub fn lex(src: [u8], file: u64) -> Vec<Tok> fails { Bad } {
                 // The body of FORMAT is not Fortran tokens: keep it as raw text.
                 while at(src, i) == ' ' { i += 1 }
                 let b = i
+                if at(src, i) != '(' { fail Bad { pos, msg: "malformed FORMAT statement" } }
                 let depth: u64 = 0
                 let quote: u8 = 0
                 while i < src.len() && src[i] != '\n' {
@@ -182,7 +183,7 @@ pub fn lex(src: [u8], file: u64) -> Vec<Tok> fails { Bad } {
                         if depth == 0 { break }
                     }
                 }
-                if depth != 0 || i == b { fail Bad { pos, msg: "malformed FORMAT statement" } }
+                if depth != 0 { fail Bad { pos, msg: "malformed FORMAT statement" } }
                 lx.toks.push(Tok { t: .Name, s: w, pos })
                 lx.toks.push(Tok { t: .Str, s: text(src, b, i, pos)?, pos })
             } else {

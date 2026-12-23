@@ -632,6 +632,10 @@ fn prep(a: Ast, mut g: Gen, e0: u32) fails { Bad } {
                 let fp = match h { .Fun(p) | .Bound(p) => p, _ => 0 }
                 let self_: u64 = if h is .Bound(_) { 1 } else { 0 }
                 let ks = a.rest(e, 1)
+                if self_ == 1 {
+                    let o = a.kid(a.kid(e, 0), 0)
+                    if ty_of(a, mut g, o)?.r > 0 { prep(a, mut g, o)? }
+                }
                 for j in 0..ks.len() {
                     let x = if a.k(ks[j]) == .Kw { a.kid(ks[j], 0) } else { ks[j] }
                     // An unallocated or disassociated actual makes an optional dummy absent; `arg` passes its address.
@@ -667,7 +671,7 @@ fn shape(a: Ast, mut g: Gen, e0: u32) -> Vec<str> fails { Bad } {
     let e = real_node(a, mut g, e0)?
     if g.f.arrs.get_view(e) is .Some(x) { return x.ext.clone() }
     for opt in [false, true] {
-        for x in a.rest(e, if a.k(e) == .Call { 1 } else { 0 }) {
+        for x in if a.k(e) == .Call { actuals(a, e) } else { a.rest(e, 0) } {
             let y = if a.k(x) == .Kw { a.kid(x, 0) } else { x }
             if ty_of(a, mut g, y)?.r > 0 && is_opt(a, g, y) == opt { return shape(a, mut g, y)? }
         }
