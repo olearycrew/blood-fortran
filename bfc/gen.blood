@@ -124,6 +124,7 @@ pub struct DT {
     fields: Vec<Field> = []
     binds: Vec<Bound> = []
     size: u64 = 0
+    align: u64 = 1
     parent: u32 = 0
     init: bool = false
     owns: bool = false
@@ -147,6 +148,8 @@ pub struct Fn {
     loops: Vec<Loop> = []
     nest: Vec<Nest> = []
     proc: u32 = 0
+    /// In code run at program start, the scopes before this one are out of reach; 0 elsewhere.
+    outer: u32 = 0
     vals: Map<u32, Val>
     arrs: Map<u32, Arr>
 }
@@ -167,6 +170,14 @@ pub struct Gen {
     modules: Map<str, u32>
     externals: Map<str, u32>
     blocks: Vec<Block>
+    /// Position of the statement or declaration being compiled.
+    at: u64 = 0
+    /// The variable being assigned while its right side is prepared.
+    lhs: u32 = 0
+    /// The variable node being assigned under a WHERE mask.
+    masked: u32 = 0
+    /// An actual argument to pass by value although it is a variable.
+    snap: u32 = 0
     /// Storage is accessed as more than one type, so type-based alias information would be wrong.
     pun: bool
     tys: Vec<Option<TR>>
@@ -818,6 +829,12 @@ fn accepts(a: Ast, mut g: Gen, e: u32, ix: u32, self_: u32) -> bool fails { Bad 
             continue
         }
         used += 1
+        if is_null(a, x) {
+            // NULL(mold) has the type of its argument.
+            let m = a.kid(x, 1)
+            if !f.ptr || (m != 0 && ty_of(a, mut g, m)?.ty != f.ty) { return false }
+            continue
+        }
         let t = ty_of(a, mut g, x)?
         if t.ty.b == .Proc || f.external {
             if t.ty.b != .Proc || !f.external { return false }

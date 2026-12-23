@@ -39,6 +39,7 @@ fn cond(a: Ast, mut g: Gen, e: u32, what: str) -> str fails { Bad } {
 }
 
 fn stmt(a: Ast, mut g: Gen, s: u32) fails { Bad } {
+    if a.pos(s) != 0 { g.at = a.pos(s) }
     let k = a.k(s)
     let nm = if k == .Assoc { a.s(s).replace("block ", "") } else { a.s(s) }
     if nm == "" || (k != .If && k != .Select && k != .Assoc) { return exec(a, mut g, s)? }
@@ -167,7 +168,14 @@ fn find_format(a: Ast, n: u32, l: str) -> u32 {
 fn simple(a: Ast, mut g: Gen, s: u32) fails { Bad } {
     match a.k(s) {
         .Assign => {
-            if user_assign(a, mut g, s)? { return call_stmt(a, mut g, a.kid(s, 2))? }
+            if user_assign(a, mut g, s)? {
+                // The right side counts as an expression, so it is copied when it is the variable being set.
+                let r = a.kid(s, 1)
+                if is_designator(a, mut g, r)? && (root(a, g, r) == root(a, g, a.kid(s, 0)) || through_pointer(a, mut g, r)?) { g.snap = r }
+                call_stmt(a, mut g, a.kid(s, 2))?
+                g.snap = 0
+                return
+            }
             assign(a, mut g, a.kid(s, 0), a.kid(s, 1), .None)?
         }
         .PtrAssign => ptr_assign(a, mut g, a.kid(s, 0), a.kid(s, 1))?
@@ -210,7 +218,10 @@ fn simple(a: Ast, mut g: Gen, s: u32) fails { Bad } {
                     if v == "delete" { more = ", i32 1" }
                 }
             }
-            g.ln("call void @frt_${if a.k(s) == .Close { "close" } else { "rewind" }}($ST, i64 ${int_arg(a, mut g, u)?}$more)")
+            let unit = int_arg(a, mut g, u)?
+            if a.s(s) == "flush" { g.ln("call void @frt_flush($ST)") } else {
+                g.ln("call void @frt_${if a.k(s) == .Close { "close" } else { "rewind" }}($ST, i64 $unit$more)")
+            }
             put_int(a, mut g, named(a, c, "iostat", 99), "0")?
         }
         .Inquire => inquire(a, mut g, a.kid(s, 0))?
@@ -308,11 +319,30 @@ fn operands(a: Ast, e: u32) -> Vec<u32> {
 }
 
 /// Prepares the right side, into a temporary when the assignment overlaps itself.
-fn prep_rhs(a: Ast, mut g: Gen, l: u32, r: u32) fails { Bad } {
-    if ty_of(a, mut g, r)?.r > 0 && overlaps(a, mut g, r, l, false)? {
+fn prep_rhs(a: Ast, mut g: Gen, l: u32, r: u32, strict: bool) fails { Bad } {
+    let save = std.mem.replace(mut g.lhs, root(a, g, l))
+    if ty_of(a, mut g, r)?.r > 0 && overlaps(a, mut g, r, l, strict)? {
         let x = materialize(a, mut g, r)?
         g.f.arrs.insert(r, x)
     } else { prep(a, mut g, r)? }
+    g.lhs = save
+}
+
+/// Whether a component of type `d` has its own ASSIGNMENT(=), which intrinsic assignment would have to call.
+fn assigns(g: Gen, d: u32, depth: u32) -> bool {
+    // Types can contain each other through allocatable components.
+    if depth > 6 { return false }
+    let dt = g.types[d.to_u64()].clone()
+    for f in dt.fields {
+        if f.ptr || f.ty.b != .Der || f.ty.d == d || (dt.parent != 0 && f.ty.d == dt.parent) { continue }
+        let t = f.ty.d
+        while t != 0 {
+            for b in g.types[t.to_u64()].binds { if b.name == "assignment(=)" { return true } }
+            t = g.types[t.to_u64()].parent
+        }
+        if assigns(g, f.ty.d, depth + 1) { return true }
+    }
+    false
 }
 
 fn assign(a: Ast, mut g: Gen, l: u32, r0: u32, mask: Option<Arr>) fails { Bad } {
@@ -323,11 +353,13 @@ fn assign(a: Ast, mut g: Gen, l: u32, r0: u32, mask: Option<Arr>) fails { Bad } 
     if t.r != 0 && t.r != tl.r { fail bad(a, r, "incompatible ranks ${tl.r} and ${t.r} in assignment") }
     let ok = fits(g, t.ty, tl.ty, is_class(a, mut g, l)?) || (is_num(tl.ty) && is_num(t.ty)) || (tl.ty.b == .Log && t.ty.b == .Log)
     if !ok { fail bad(a, r, "cannot convert ${g.ty_name(t.ty)} to ${g.ty_name(tl.ty)} in assignment") }
+    if tl.ty.b == .Der && assigns(g, tl.ty.d, 0) { fail bad(a, l, "assignment of '${g.types[tl.ty.d.to_u64()].name}', which has a component with a defined assignment, is not supported") }
     if a.k(l) != .Call && (tl.r == 0 || t.r > 0) {
         let d = des(a, mut g, l)?
         if d.cls && !d.alloc { fail bad(a, l, "assignment to a polymorphic variable needs it to be ALLOCATABLE") }
         if d.alloc {
-            if tl.r > 0 { prep_rhs(a, mut g, l, r)? }
+            // A new length moves every element, so the source must not be the old array.
+            if tl.r > 0 { prep_rhs(a, mut g, l, r, d.colon)? }
             return assign_alloc(a, mut g, d, r)?
         }
     }
@@ -338,7 +370,22 @@ fn assign(a: Ast, mut g: Gen, l: u32, r0: u32, mask: Option<Arr>) fails { Bad } 
         g.store(d.ty, d.addr, d.len, w)
         return
     }
-    prep_rhs(a, mut g, l, r)?
+    if has_vector(a, mut g, l)? {
+        prep_rhs(a, mut g, l, r, true)?
+        let s = vs_open(a, mut g, l, true)?
+        if t.r > 0 {
+            let ext = shape(a, mut g, r)?
+            for j in 0..ext.len() { same_extent(a, mut g, r, s.ext[j], ext[j], "different shape for array assignment on dimension ${j + 1}")? }
+        }
+        let ix = g.open_loops(s.ext)
+        let v = ev(a, mut g, r, ix)?
+        let w = convert(a, mut g, v, tl.ty, r)?
+        let to = vs_elem(a, mut g, l, s, ix)
+        g.store(tl.ty, to, s.b.el, w)
+        g.close_loops(s.ext.len())
+        return
+    }
+    prep_rhs(a, mut g, l, r, false)?
     let d = des(a, mut g, l)?
     store_all(a, mut g, d, r, mask)?
 }
@@ -416,10 +463,10 @@ fn assign_alloc(a: Ast, mut g: Gen, d: D, r: u32) fails { Bad } {
     let ext = shape(a, mut g, r)?
     let el = d.arr.el.clone()
     if d.colon {
-        let zero: Vec<str> = []
-        for _ in ext { zero.push("0") }
-        el = if g.f.arrs.get_view(r) is .Some(x) { x.el.clone() } else { ev(a, mut g, r, zero)?.len }
+        el = elem_len(a, mut g, r)?
     }
+    // A whole array on the right passes its lower bounds on.
+    let from = if is_whole(a, mut g, r)? && is_designator(a, mut g, r)? { des(a, mut g, r)?.arr } else { no_arr(d.ty) }
     let same = g.op("icmp ne ptr $old, null")
     for j in 0..ext.len() {
         let c = g.op("icmp eq i64 ${d.arr.ext[j]}, ${ext[j]}")
@@ -435,8 +482,9 @@ fn assign_alloc(a: Ast, mut g: Gen, d: D, r: u32) fails { Bad } {
     g.place(y)
     let x = Arr { ty: d.ty, base: "", el: el.clone() }
     let st = el
-    for e in ext {
-        x.lb.push("1")
+    for j in 0..ext.len() {
+        let e = ext[j].clone()
+        x.lb.push(if from.lb.len() > j { bound_of(mut g, "lbound", from, j, true) } else { "1" })
         x.ext.push(e.clone())
         x.st.push(st.clone())
         st = g.mul(st, e)
@@ -461,6 +509,9 @@ fn ptr_assign(a: Ast, mut g: Gen, l: u32, r: u32) fails { Bad } {
     if a.k(l) == .Call { fail bad(a, l, "pointer bounds remapping is not supported") }
     let d = des(a, mut g, l)?
     if !d.ptr { fail bad(a, l, "left side of pointer assignment must be a POINTER") }
+    set_ptr(a, mut g, d, r)?
+}
+fn set_ptr(a: Ast, mut g: Gen, d: D, r: u32) fails { Bad } {
     let n: u64 = if d.r > 0 { 16 + 24 * d.r.to_u64() } else { 16 }
     if is_null(a, r) {
         g.zero(d.slot, "$n")
@@ -473,11 +524,12 @@ fn ptr_assign(a: Ast, mut g: Gen, l: u32, r: u32) fails { Bad } {
         if a.k(r) == .Call {
             let h = head(a, mut g, r)?
             let f = match h { .Fun(x) | .Bound(x) => x, _ => 0 }
-            if f != 0 && g.syms[g.procs[f.to_u64()].res.to_u64()].ptr && t.ty.b != .Chr {
+            if f != 0 && g.syms[g.procs[f.to_u64()].res.to_u64()].ptr {
                 let v = call_raw(a, mut g, r, f, [])?
                 if d.r > 0 { g.memcpy(d.slot, v.v, "$n") } else {
                     g.ln("store ptr ${v.v}, ptr ${d.slot}$DESC")
-                    if d.cls { g.set_word(d.slot, "${t.ty.d}") }
+                    if d.colon { g.set_word(d.slot, v.len) }
+                    if d.cls { g.set_word(d.slot, if g.syms[g.procs[f.to_u64()].res.to_u64()].class { v.len } else { "${t.ty.d}" }) }
                 }
                 return
             }
@@ -539,7 +591,9 @@ fn where_body(a: Ast, mut g: Gen, b: u32, on: Arr) fails { Bad } {
         let l = a.kid(x, 0)
         if ty_of(a, mut g, l)?.r.to_u64() != on.ext.len() { fail bad(a, x, "assignment inside WHERE must match the mask's rank") }
         check_target(a, mut g, l)?
-        prep_rhs(a, mut g, l, a.kid(x, 1))?
+        g.masked = l
+        prep_rhs(a, mut g, l, a.kid(x, 1), false)?
+        g.masked = 0
         let d = des(a, mut g, l)?
         for j in 0..on.ext.len() { same_extent(a, mut g, x, d.arr.ext[j], on.ext[j], "WHERE mask and assignment have different shapes")? }
         store_all(a, mut g, d, a.kid(x, 1), .Some(on.clone()))?
@@ -740,6 +794,7 @@ fn forall_buffered(a: Ast, mut g: Gen, levels: Vec<u32>, l: u32, r: u32) fails {
     let tab = ""
     let on = ""
     let t = INT4
+    // Each entry holds a value and the address it belongs to, both found before anything changes.
     for pass in 0..3u64 {
         g.ln("store i64 0, ptr $k")
         loops = conc_open(a, mut g, levels)?
@@ -753,7 +808,8 @@ fn forall_buffered(a: Ast, mut g: Gen, levels: Vec<u32>, l: u32, r: u32) fails {
             if q.r != 0 || ty_of(a, mut g, r)?.r != 0 || t.b == .Chr || (t.b == .Der && g.types[t.d.to_u64()].owns) { fail bad(a, l, "this FORALL assignment depends on what it changes, which is only supported for plain scalars") }
             let skip = g.lab("fs")
             let f = g.gep(on, i)
-            let p = g.gep(tab, g.mul(i, "16"))
+            let p = g.gep(tab, g.mul(i, "24"))
+            let at = g.gep(p, "16")
             if t.b == .Der { fail bad(a, l, "this FORALL assignment depends on what it changes, which is only supported for plain scalars") }
             if pass == 1 {
                 g.ln("store i8 0, ptr $f")
@@ -761,6 +817,7 @@ fn forall_buffered(a: Ast, mut g: Gen, levels: Vec<u32>, l: u32, r: u32) fails {
                 let v = ev(a, mut g, r, [])?
                 let w = convert(a, mut g, v, t, r)?
                 g.store(t, p, "0", w)
+                g.ln("store ptr ${des(a, mut g, l)?.addr}, ptr $at$DESC")
                 g.ln("store i8 1, ptr $f")
             } else {
                 let c = g.op("load i8, ptr $f")
@@ -769,8 +826,8 @@ fn forall_buffered(a: Ast, mut g: Gen, levels: Vec<u32>, l: u32, r: u32) fails {
                 g.cbr(z, y, skip)
                 g.place(y)
                 let v = g.load(t, p, "0")
-                let d = des(a, mut g, l)?
-                g.store(t, d.addr, "0", v)
+                let to = g.op("load ptr, ptr $at$DESC")
+                g.store(t, to, "0", v)
             }
             g.place(skip)
         }
@@ -779,7 +836,7 @@ fn forall_buffered(a: Ast, mut g: Gen, levels: Vec<u32>, l: u32, r: u32) fails {
         if pass == 0 {
             let m = g.op("load i64, ptr $k")
             on = g.temp(m)
-            tab = g.temp(g.mul(m, "16"))
+            tab = g.temp(g.mul(m, "24"))
         }
     }
 }
@@ -906,6 +963,7 @@ fn allocate(a: Ast, mut g: Gen, s: u32) fails { Bad } {
     let source = named(a, s, "source", 99)
     let mold = named(a, s, "mold", 99)
     let n: u64 = 0
+    let end = g.lab("ax")
     for x0 in a.rest(s, 0) {
         let x = x0
         if a.k(x) == .Kw {
@@ -957,7 +1015,8 @@ fn allocate(a: Ast, mut g: Gen, s: u32) fails { Bad } {
                 g.cbr(ok, y, z)
                 g.place(z)
                 put_int(a, mut g, stat, "5014")?
-                g.br(after)
+                put_msg(a, mut g, named(a, s, "errmsg", 99), "Attempt to allocate an allocated object")?
+                g.br(end)
                 g.place(y)
             }
         }
@@ -1033,14 +1092,24 @@ fn allocate(a: Ast, mut g: Gen, s: u32) fails { Bad } {
                 store_all(a, mut g, t, source, .None)?
             }
         }
-        put_int(a, mut g, stat, "0")?
         g.place(after)
     }
     if n == 0 { fail bad(a, s, "ALLOCATE needs an object") }
+    put_int(a, mut g, stat, "0")?
+    g.place(end)
 }
 
+/// Sets the ERRMSG= variable, if any.
+fn put_msg(a: Ast, mut g: Gen, x: u32, msg: str) fails { Bad } {
+    if x == 0 { return }
+    if ty_of(a, mut g, x)?.ty.b != .Chr || !is_designator(a, mut g, x)? { fail bad(a, x, "ERRMSG= needs a CHARACTER variable") }
+    let d = des(a, mut g, x)?
+    let (p, n) = g.text(msg)
+    g.store(CHR, d.addr, d.len, Val { ty: CHR, v: p, len: "$n" })
+}
 fn deallocate(a: Ast, mut g: Gen, s: u32) fails { Bad } {
     let stat = named(a, s, "stat", 99)
+    let end = g.lab("dx")
     for x in a.rest(s, 0) {
         if a.k(x) == .Kw { continue }
         if !is_designator(a, mut g, x)? { fail bad(a, x, "cannot DEALLOCATE this") }
@@ -1048,16 +1117,41 @@ fn deallocate(a: Ast, mut g: Gen, s: u32) fails { Bad } {
         if !d.alloc && !d.ptr { fail bad(a, x, "deallocate-object must be ALLOCATABLE or a POINTER") }
         let p = g.op("load ptr, ptr ${d.slot}$DESC")
         let ok = g.op("icmp ne ptr $p, null")
+        let done = g.lab("de")
         if stat == 0 { g.guard(ok, a.pos(x), "Attempt to DEALLOCATE unallocated '${a.s(x)}'") } else {
-            let r = g.op("select i1 $ok, i64 0, i64 1")
-            put_int(a, mut g, stat, r)?
+            let y = g.lab("ok")
+            let z = g.lab("no")
+            g.cbr(ok, y, z)
+            g.place(z)
+            put_int(a, mut g, stat, "1")?
+            put_msg(a, mut g, named(a, s, "errmsg", 99), "Attempt to deallocate an unallocated object")?
+            g.br(end)
+            g.place(y)
         }
         g.ln("call void @free(ptr $p)")
         g.zero(d.slot, "${if d.r > 0 { 16 + 24 * d.r } else { 16 }}")
+        g.place(done)
     }
+    put_int(a, mut g, stat, "0")?
+    g.place(end)
 }
 
 // ---------------------------------------------------------------- CALL
+
+/// Whether the call `e` of `p` may change the actual argument in node `x`.
+fn writes(a: Ast, g: Gen, e: u32, p: u32, x: u32) -> bool {
+    let ks = a.rest(e, 1)
+    let ds = g.procs[p.to_u64()].args.clone()
+    let shift: u64 = if a.k(a.kid(e, 0)) == .Comp { 1 } else { 0 }
+    for j in 0..ks.len() {
+        if ks[j] != x { continue }
+        for n in 0..ds.len() {
+            let s = g.syms[ds[n].to_u64()].clone()
+            if if a.k(x) == .Kw { s.name == a.s(x) } else { n == j + shift } { return !s.ro }
+        }
+    }
+    true
+}
 
 fn call_stmt(a: Ast, mut g: Gen, e: u32) fails { Bad } {
     let b = a.kid(e, 0)
@@ -1089,7 +1183,17 @@ fn call_stmt(a: Ast, mut g: Gen, e: u32) fails { Bad } {
     }
     for x0 in a.rest(e, 1) {
         let x = if a.k(x0) == .Kw { a.kid(x0, 0) } else { x0 }
-        if ty_of(a, mut g, x)?.r > 0 { prep(a, mut g, x)? }
+        if ty_of(a, mut g, x)?.r == 0 { continue }
+        let clash = false
+        for y0 in a.rest(e, 1) {
+            let y = if a.k(y0) == .Kw { a.kid(y0, 0) } else { y0 }
+            if y == x || !is_designator(a, mut g, y)? || !writes(a, g, e, p, y0) || writes(a, g, e, p, x0) { continue }
+            if overlaps(a, mut g, x, y, false)? { clash = true }
+        }
+        if clash {
+            let z = materialize(a, mut g, x)?
+            g.f.arrs.insert(x, z)
+        } else { prep(a, mut g, x)? }
     }
     let ext = shape(a, mut g, lead)?
     let ix = g.open_loops(ext)
@@ -1312,7 +1416,7 @@ fn inquire(a: Ast, mut g: Gen, c: u32) fails { Bad } {
         if ty_of(a, mut g, y)?.ty.b != .Log { fail bad(a, y, "expected a LOGICAL variable") }
         let d = des(a, mut g, y)?
         // Any usable unit number exists.
-        let w = if a.s(x) == "exist" && u != 0 { "true" } else { g.op("icmp ne i32 $r, 0") }
+        let w = if a.s(x) == "exist" && u != 0 { g.op("icmp sge i64 ${int_arg(a, mut g, u)?}, 0") } else { g.op("icmp ne i32 $r, 0") }
         g.store(d.ty, d.addr, "0", Val { ty: d.ty, v: w })
     }
 }
@@ -1366,7 +1470,13 @@ fn open_stmt(a: Ast, mut g: Gen, c: u32) fails { Bad } {
     let st = named(a, c, "iostat", 99)
     g.f.used = true
     let r = g.op("call i64 @frt_open($ST, i64 ${pos_line(a.pos(c))}, i64 $n, ptr $nm, i64 $nl, i32 $status, i32 $action, i32 $position, i32 ${if st != 0 { "1" } else { "0" }})")
-    put_int(a, mut g, nu, r)?
+    if nu != 0 {
+        // Left alone when the file could not be opened.
+        let old = g.i64_of(ev(a, mut g, nu, [])?)
+        let ok = g.op("icmp sge i64 $r, 0")
+        let to = g.op("select i1 $ok, i64 $r, i64 $old")
+        put_int(a, mut g, nu, to)?
+    }
     if st != 0 {
         let q = g.op("call i32 @frt_iostat($ST)")
         let w = g.op("sext i32 $q to i64")

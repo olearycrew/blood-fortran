@@ -4,7 +4,7 @@ namespace bfc
 const USAGE: str = "usage: bfc FILE.f90... [-o OUT] [-S] [-O0|-O1|-O2|-O3] [--no-check]\n"
 
 /// Named constants every program may `use`, compiled like any other module.
-const BUILTIN: str = "module iso_fortran_env\ninteger, parameter :: int8=1, int16=2, int32=4, int64=8, real32=4, real64=8, input_unit=5, output_unit=6, error_unit=0, iostat_end=-1, iostat_eor=-2\nend module\nmodule iso_c_binding\ninteger, parameter :: c_int=4, c_long=8, c_float=4, c_double=8, c_char=1, c_size_t=8\nend module\n"
+const BUILTIN: str = "module iso_fortran_env\ninteger, parameter :: int8=1, int16=2, int32=4, int64=8, real32=4, real64=8, input_unit=5, output_unit=6, error_unit=0, iostat_end=-1, iostat_eor=-2, iostat_inquire_internal_unit=5018, real128=16, character_storage_size=8, numeric_storage_size=32, file_storage_size=8\nend module\nmodule iso_c_binding\ninteger, parameter :: c_int=4, c_long=8, c_float=4, c_double=8, c_char=1, c_size_t=8, c_signed_char=1, c_short=2, c_long_long=8, c_int8_t=1, c_int16_t=2, c_int32_t=4, c_int64_t=8, c_intptr_t=8, c_float_complex=4, c_double_complex=8, c_bool=1\ncharacter, parameter :: c_null_char=achar(0), c_new_line=achar(10)\nend module\n"
 
 const PRELUDE: str = """
 target triple = "x86_64-unknown-linux-gnu"
@@ -213,11 +213,9 @@ pub fn compile(srcs: Vec<Vec<u8>>, checks: bool) -> std.bytes.Bytes fails { Bad 
     }
     let a = Ast { n: move nodes }
     let g = Gen.new(a.n.len(), checks)
-    let procs = declare_units(a, mut g, units)?
-    let main = ""
-    for p in procs {
-        gen_proc(a, mut g, p)?
-        if a.k(g.procs[p.to_u64()].node) == .Program { main = g.procs[p.to_u64()].link.clone() }
+    let main = generate(a, mut g, units) catch {
+        // Nodes made by the compiler have no position of their own.
+        Bad { pos, msg } => fail Bad { pos: if pos >> 48 == 0 { g.at } else { pos }, msg }
     }
     let o = std.bytes.Bytes.new()
     o.push_str(PRELUDE)
@@ -239,6 +237,17 @@ pub fn compile(srcs: Vec<Vec<u8>>, checks: bool) -> std.bytes.Bytes fails { Bad 
     // With punned storage every access gets the same type, which promises the optimizer nothing.
     o.push_str(if g.pun { META.replace("{!3, !3", "{!1, !1").replace("{!5, !5", "{!1, !1").replace("{!7, !7", "{!1, !1").replace("{!9, !9", "{!1, !1") } else { META })
     o
+}
+
+/// Emits every procedure; returns the main program's symbol.
+fn generate(a: Ast, mut g: Gen, units: Vec<u32>) -> str fails { Bad } {
+    let main = ""
+    for p in declare_units(a, mut g, units)? {
+        g.at = a.pos(g.procs[p.to_u64()].node)
+        gen_proc(a, mut g, p)?
+        if a.k(g.procs[p.to_u64()].node) == .Program { main = g.procs[p.to_u64()].link.clone() }
+    }
+    main
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {

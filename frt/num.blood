@@ -129,7 +129,7 @@ priv fn exponential(st: [u64], x: f64, kind: u8) -> Vec<u8> needs { C, std.Unsaf
     if before <= 0 {
         // Room for the optional zero: sign, point, d digits and a four-column exponent.
         let expw = if st[EE] == NONE { 4 } else { st[EE] + 2 }
-        if w == 0 || w >= o.len() + d + 2 + expw { o.push('0') }
+        if (w == 0 && (st[EE] == NONE || st[EE] == 0)) || w >= o.len() + d + 2 + expw { o.push('0') }
         o.push('.')
         for _ in 0..(0 - before) { o.push('0') }
         for c in r.d { o.push(c) }
@@ -140,7 +140,7 @@ priv fn exponential(st: [u64], x: f64, kind: u8) -> Vec<u8> needs { C, std.Unsaf
             if i < r.d.len() { o.push(r.d[i]) }
         }
     }
-    push_exp(mut o, e, st[EE], if kind == 'd' { 'D' } else { 'E' })
+    push_exp(mut o, e, if w == 0 && st[EE] == NONE { 0 } else { st[EE] }, if kind == 'd' { 'D' } else { 'E' })
     o
 }
 
@@ -148,6 +148,12 @@ priv fn put_real(mut st: [u64], x: f64, k: i32) needs { C, std.Unsafe } {
     let c: u8 = st[EC].to_u8()
     let w = st[EW]
     let plus = st[PLUS] == 1
+    // Without decimals G edits like E.
+    if c == 'g' && w != 0 && st[ED] == 0 { c = 'e' }
+    if (c == 'e' || c == 'd') && st[ED] == 0 && st[SCALE] != 1 && finite(x) {
+        fail_io(mut st, 5006, "Precision not greater than zero in format specifier 'E' or 'D'")
+        return
+    }
     match c {
         'f' => {
             let y = x
@@ -157,6 +163,7 @@ priv fn put_real(mut st: [u64], x: f64, k: i32) needs { C, std.Unsafe } {
             field(mut st, fixed(y, w, if st[ED] == NONE { 0 } else { st[ED] }, plus), w)
         }
         'e' | 'd' | 's' | 'n' => field(mut st, exponential(st, x, c), w)
+        'z' | 'o' | 'b' => put_bits(mut st, if k == 4 { std.f32.to_bits(x.to_f32()).to_u64() } else { std.f64.to_bits(x) })
         'g' => {
             if w == 0 && st[ED] == NONE {
                 put(mut st, default_real(x, k))
@@ -170,7 +177,7 @@ priv fn put_real(mut st: [u64], x: f64, k: i32) needs { C, std.Unsafe } {
             } else if x == 0.0 || (r.e >= -1 && r.e < d.to_i64()) {
                 let dd = if x == 0.0 { d - 1 } else { (d.to_i64() - r.e - 1).to_u64() }
                 let fw = if w > n { w - n } else { 0 }
-                field(mut st, fixed(x, fw, dd, plus), fw)
+                field(mut st, fixed(x, if w == 0 { 99 } else { fw }, dd, plus), fw)
                 blanks(mut st, n)
             } else {
                 field(mut st, exponential(st, x, 'e'), w)
@@ -201,6 +208,23 @@ priv fn ready(mut st: [u64]) -> bool needs { C, std.Unsafe } {
     st[STAT] == 0
 }
 
+/// Digits per character of the B, O and Z edits, as a shift.
+priv fn radix(c: u8) -> u64 { match c { 'z' => 4, 'o' => 3, _ => 1 } }
+priv fn put_bits(mut st: [u64], v: u64) needs { C, std.Unsafe } {
+    let u = v
+    let sh = radix(st[EC].to_u8())
+    let rev: Vec<u8> = []
+    loop {
+        let d = (u & ((1u64 << sh) - 1)).to_u8()
+        rev.push(if d < 10 { d + 48 } else { d + 55 })
+        u = u >> sh
+        if u == 0 { break }
+    }
+    while st[ED] != NONE && rev.len() < st[ED] { rev.push('0') }
+    rev.reverse()
+    field(mut st, rev, st[EW])
+}
+
 @export("frt_wint") pub fn wint(mut st: [u64], v: i64, k: i32) {
     provide { C, std.Unsafe } {
         if !ready(mut st) { return }
@@ -226,17 +250,7 @@ priv fn ready(mut st: [u64]) -> bool needs { C, std.Unsafe } {
             'z' | 'o' | 'b' => {
                 let u = v.to_u64()
                 if k < 8 { u = u & ((1u64 << (k.to_u64() * 8)) - 1) }
-                let sh: u64 = if c == 'z' { 4 } else if c == 'o' { 3 } else { 1 }
-                let rev: Vec<u8> = []
-                loop {
-                    let d = (u & ((1u64 << sh) - 1)).to_u8()
-                    rev.push(if d < 10 { d + 48 } else { d + 55 })
-                    u = u >> sh
-                    if u == 0 { break }
-                }
-                while st[ED] != NONE && rev.len() < st[ED] { rev.push('0') }
-                rev.reverse()
-                field(mut st, rev, st[EW])
+                put_bits(mut st, u)
             }
             _ => die(st, "Expected ${edit_name(c)} for item ${st[ITEM]} in formatted transfer, got INTEGER")
         }
@@ -332,12 +346,37 @@ priv fn token(mut st: [u64], mut t: Vec<u8>, text: bool) -> bool needs { C, std.
         }
         return true
     }
-    loop {
-        let c = rch(st)
-        if c == 10 {
-            next_record(mut st)
-            if st[STAT] != 0 { return false }
-        } else if c == ' ' || c == 9 || c == 13 { st[POS] += 1 } else { break }
+    let again = st[REP] > 0
+    if again {
+        // The same text again: `r*c`.
+        // ponytail: a repeated quoted value that spans records is not re-read; keep the value if that matters.
+        st[REP] -= 1
+        st[POS] = st[EW]
+    } else {
+        loop {
+            let c = rch(st)
+            if c == 10 {
+                next_record(mut st)
+                if st[STAT] != 0 { return false }
+            } else if c == ' ' || c == 9 || c == 13 { st[POS] += 1 } else { break }
+        }
+        let j = st[POS]
+        let n: u64 = 0
+        while j < st[LEN] && peek(st[REC] + j) >= '0' && peek(st[REC] + j) <= '9' && n < 1000000000 {
+            n = n * 10 + (peek(st[REC] + j) - '0').to_u64()
+            j += 1
+        }
+        if n > 0 && j < st[LEN] && peek(st[REC] + j) == '*' {
+            st[POS] = j + 1
+            st[EW] = j + 1
+            st[REP] = n - 1
+            again = true
+        }
+    }
+    if again && is_sep(rch(st)) {
+        // `r*` alone: that many null values.
+        if rch(st) == ',' { st[POS] += 1 }
+        return false
     }
     let c = rch(st)
     if c == '/' {
@@ -374,7 +413,7 @@ priv fn token(mut st: [u64], mut t: Vec<u8>, text: bool) -> bool needs { C, std.
 
 priv fn squeeze(t: Vec<u8>) -> Vec<u8> {
     let o: Vec<u8> = []
-    for c in t { if c != ' ' && c != 13 { o.push(if c == 'd' || c == 'D' { 'e' } else { c }) } }
+    for c in t { if c != ' ' && c != 13 { o.push(if c == 'd' || c == 'D' || c == 'q' || c == 'Q' { 'e' } else { c }) } }
     o
 }
 priv fn bad(mut st: [u64], what: str) needs { C, std.Unsafe } {
@@ -382,11 +421,32 @@ priv fn bad(mut st: [u64], what: str) needs { C, std.Unsafe } {
     fail_io(mut st, 5010, how)
 }
 
+/// Reads the B, O or Z field `t` into the `k` bytes at `p`.
+priv fn get_bits(mut st: [u64], t: Vec<u8>, p: u64, k: i32) needs { C, std.Unsafe } {
+    let sh = radix(st[EC].to_u8())
+    let u: u64 = 0
+    for c in t {
+        if c == ' ' { continue }
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 87).to_u64() } else if c >= 'A' && c <= 'F' { (c - 55).to_u64() } else { 99 }
+        if d >= 1u64 << sh {
+            bad(mut st, "integer")
+            return
+        }
+        u = (u << sh) | d
+    }
+    for b in 0..k.to_u64() { poke(p + b, ((u >> (b * 8)) & 255).to_u8()) }
+}
+
 @export("frt_rint") pub fn rint(mut st: [u64], p: u64, k: i32) {
     provide { C, std.Unsafe } {
         let t: Vec<u8> = []
         if !token(mut st, mut t, false) { return }
         let s = squeeze(t)
+        let ec: u8 = st[EC].to_u8()
+        if st[FMTD] == 1 && (ec == 'z' || ec == 'o' || ec == 'b') {
+            get_bits(mut st, t, p, k)
+            return
+        }
         let v: i64 = 0
         let i: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
         let max: i64 = match k { 1 => 127, 2 => 32767, 4 => 2147483647, _ => 9223372036854775807 }
@@ -415,12 +475,19 @@ priv fn bad(mut st: [u64], what: str) needs { C, std.Unsafe } {
     provide { C, std.Unsafe } {
         let t: Vec<u8> = []
         if !token(mut st, mut t, false) { return }
+        let ec: u8 = st[EC].to_u8()
+        if st[FMTD] == 1 && (ec == 'z' || ec == 'o' || ec == 'b') {
+            get_bits(mut st, t, p, k)
+            return
+        }
         let s = squeeze(t)
         if s.len() == 0 { s.push('0') }
         let point = false
+        let nan = false
         for c in s {
             if c == '.' { point = true }
-            if c == 'x' || c == 'X' || c == '(' {
+            if c == '(' { nan = true }
+            if (c == 'x' || c == 'X') && !nan {
                 bad(mut st, "real number")
                 return
             }
@@ -518,7 +585,7 @@ priv fn bad(mut st: [u64], what: str) needs { C, std.Unsafe } {
             let why = if status == 111 { "No such file or directory" } else if status == 110 { "File exists" } else { "Cannot open" }
             fail_io(mut st, if status == 110 { 17 } else { 2 }, "Cannot open file '$shown': $why")
         }
-        u
+        if f == 0 { -1 } else { u }
     }
 }
 
@@ -534,7 +601,7 @@ priv fn bad(mut st: [u64], what: str) needs { C, std.Unsafe } {
 /// INQUIRE: bit 0 when the file exists (unit < 0), else when the unit is open.
 @export("frt_inquire") pub fn inquire(mut st: [u64], unit: i64, name: u64, nlen: i64) -> i32 {
     provide { C, std.Unsafe } {
-        if unit >= 0 { return if unit <= 99 && st[UNITS + unit.to_u64()] != 0 { 1 } else { 0 } }
+        if unit >= 0 || name == 0 { return if unit >= 0 && unit <= 99 && st[UNITS + unit.to_u64()] != 0 { 1 } else { 0 } }
         let nm: Vec<u8> = []
         for j in 0..len_trim_(name, nlen).to_u64() { nm.push(peek(name + j)) }
         let p = cname(mut st, nm)

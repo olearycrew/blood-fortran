@@ -98,6 +98,7 @@ fn implicit_proc(mut g: Gen, name: str, ty: Ty) -> u32 {
 }
 
 fn declare(a: Ast, mut g: Gen, d: u32) fails { Bad } {
+    if a.pos(d) != 0 { g.at = a.pos(d) }
     match a.k(d) {
         .Nil | .Label => ()
         .Implicit => g.scopes[g.sc.to_u64()].strict = true
@@ -256,6 +257,7 @@ fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
             dt.parent = p
             dt.fields = par.fields.clone()
             dt.size = par.size
+            dt.align = par.align
             dt.init = par.init
             dt.owns = par.owns
             dt.fields.push(Field { name: par.name.clone(), ty: Ty { b: .Der, k: 0, d: p }, rank: 0, off: 0, size: par.size, lb: [], ext: [], alloc: false, ptr: false, len: 0, init: 0 })
@@ -294,7 +296,7 @@ fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
             } else {
                 if len < 0 { fail bad(a, x, "deferred-length component must be ALLOCATABLE") }
                 let n = if ty.b == .Chr { len.to_u64() } else { size_of(g, ty) }
-                al = match ty.b { .Der => 8, .Chr => 1, _ => ty.k.to_u64() }
+                al = match ty.b { .Der => g.types[ty.d.to_u64()].align, .Chr => 1, _ => ty.k.to_u64() }
                 if s.dims != 0 {
                     for q in a.rest(s.dims, 0) {
                         if a.s(q) != "" { fail bad(a, x, "component '${s.name}' needs constant bounds") }
@@ -313,19 +315,27 @@ fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
                 }
             }
             if s.init != 0 { dt.init = true }
+            if al > dt.align { dt.align = al }
             f.off = align_up(dt.size, al)
             dt.size = f.off + f.size
             dt.fields.push(move f)
         }
         g.types[ix] = dt.clone()
     }
-    dt.size = align_up(dt.size, 8)
+    dt.size = align_up(dt.size, dt.align)
     for b in a.rest(a.kid(d, 2), 0) {
         let how = a.s(a.kid(b, 1))
         if how == "deferred" && !dt.abstract_ { fail bad(a, b, "DEFERRED bindings are only allowed in an ABSTRACT type") }
         let q = Bound { name: a.s(b), target: if a.kid(b, 0) != 0 { a.s(a.kid(b, 0)) } else { "" }, how, pos: a.pos(b) }
         for x in a.rest(b, 2) { q.targets.push(a.s(x)) }
         dt.binds.push(q.clone())
+        let up = dt.parent
+        while up != 0 {
+            for w in g.types[up.to_u64()].binds {
+                if w.name.contains("(") { for z in w.targets { if z == q.name { fail bad(a, b, "overriding '$z', which the inherited ${w.name} uses, is not supported") } } }
+            }
+            up = g.types[up.to_u64()].parent
+        }
         if !q.name.contains("(") { continue }
         // A generic operator works like an interface block naming the bound procedures.
         let list: Vec<u32> = []
@@ -345,10 +355,13 @@ fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
 fn new_proc(a: Ast, mut g: Gen, node: u32, host: u32, prefix: str) -> u32 {
     let nm = a.s(node)
     let p = Proc { name: nm.clone(), link: "@$prefix$nm", node, scope: 0, host }
+    let impure = false
     for x in a.rest(a.kid(node, 6), 0) {
         if a.s(x) == "elemental" { p.elemental = true }
         if a.s(x) == "pure" { p.pure_ = true }
+        if a.s(x) == "impure" { impure = true }
     }
+    if p.elemental && !impure { p.pure_ = true }
     g.procs.push(move p)
     (g.procs.len() - 1).to_u32()
 }
@@ -556,8 +569,9 @@ fn Gen.read_desc(mut g: Gen, ty: Ty, p: str, rank: u32) -> Arr {
 
 /// Runs `Fn`-switching work for code that must execute once at program start.
 fn Gen.enter_init(mut g: Gen) -> Fn {
-    let cur = g.f.proc
-    std.mem.replace(mut g.f, Fn.new(cur))
+    let f = Fn.new(g.f.proc)
+    f.outer = g.scopes.len().to_u32()
+    std.mem.replace(mut g.f, move f)
 }
 fn Gen.leave_init(mut g: Gen, move saved: Fn) {
     let f = std.mem.replace(mut g.f, move saved)
@@ -582,9 +596,15 @@ fn bounds(a: Ast, mut g: Gen, s: Sym, mut x: Arr) fails { Bad } {
         x.lb.push(lo.clone())
         x.st.push(st.clone())
         if a.s(d) == "*" {
-            if s.param && ds.len() == 1 {
-                let n = ty_len(a, mut g, s.init)?
-                x.ext.push("$n")
+            if s.param {
+                let n = if a.k(s.init) == .Arr { "${ty_len(a, mut g, s.init)?}" } else {
+                    prep(a, mut g, s.init)?
+                    let v = shape(a, mut g, s.init)?
+                    if v.len() != ds.len() { fail Bad { pos: s.pos, msg: "'${s.name}' and its value have different ranks" } }
+                    v[x.ext.len()].clone()
+                }
+                st = g.mul(st, n)
+                x.ext.push(n)
             } else {
                 x.open_end = true
                 x.ext.push("1")
@@ -656,8 +676,12 @@ fn init_der(a: Ast, mut g: Gen, d: u32, p: str) fails { Bad } {
     let save = g.sc
     g.sc = dt.scope
     for f in dt.fields {
-        if f.name == "" || f.alloc || f.ptr { continue }
+        if f.name == "" || f.alloc { continue }
         let q = g.gep(p, "${f.off}")
+        if f.ptr {
+            if f.init != 0 && !is_null(a, f.init) { set_ptr(a, mut g, D { ty: f.ty, r: f.rank, arr: no_arr(f.ty), ptr: true, colon: f.len < 0, cls: f.class && f.rank == 0, slot: q }, f.init)? }
+            continue
+        }
         if f.ty.b == .Der && f.init == 0 {
             if !g.types[f.ty.d.to_u64()].init || (dt.parent != 0 && f.name == g.types[dt.parent.to_u64()].name) { continue }
             let n: i64 = 1
@@ -721,7 +745,10 @@ fn stor(a: Ast, mut g: Gen, i: u32) -> Stor fails { Bad } {
         else { fail Bad { pos: s.pos, msg: "'${s.name}' is not available here" } }
         s = g.syms[i.to_u64()].clone()
     }
-    if s.glob || owner == g.f.proc { return s.at }
+    if s.glob { return s.at }
+    // Code that runs before the program starts has no access to a procedure's variables.
+    if s.scope < g.f.outer { fail Bad { pos: 0, msg: "'${s.name}' cannot be used in an initial value; it must be a constant or have the SAVE attribute" } }
+    if owner == g.f.proc { return s.at }
     if g.f.imp.get_cloned(i) is .Some(x) { return x }
     // A host procedure's variable: load its address from the frame passed in %host.
     let off = s.slot.to_u64() * 16
@@ -760,6 +787,8 @@ fn make_live(a: Ast, mut g: Gen, i: u32) fails { Bad } {
     if s.class && fixed && !s.dummy && s.kind == .Var { fail Bad { pos: s.pos, msg: "CLASS variable '${s.name}' must be a dummy argument, ALLOCATABLE or a POINTER" } }
     let cn: Option<i64> = .None
     if s.rank > 0 && fixed && !s.dummy && !s.result { cn = const_size(a, mut g, i)? }
+    // Variables of the main program are saved, so an initial pointer may name them.
+    if is_main && s.target && fixed && !s.result { glob = true }
     if is_main && cn is .Some(_) && (s.ty.b != .Chr || s.lenk != .Expr || cint(a, mut g, s.lenx)? is .Some(_)) { glob = true }
     if glob {
         let saved = g.enter_init()
@@ -784,6 +813,7 @@ fn make_live(a: Ast, mut g: Gen, i: u32) fails { Bad } {
                 r.arr = .Some(move x)
             }
         }
+        if r.arr is .Some(x) { for b in x.lb { if !(lit(b) is .Some(_)) { size = "" } } }
         if !(lit(size) is .Some(_)) { fail Bad { pos: s.pos, msg: "'${s.name}' needs constant bounds here" } }
         if s.blk == 0 { g.glob.push_str("$nm = internal global [$size x i8] zeroinitializer, align 16\n") }
         g.syms[i.to_u64()].glob = true
@@ -800,6 +830,9 @@ fn make_live(a: Ast, mut g: Gen, i: u32) fails { Bad } {
                     g.store(s.ty, nm, r.len, w)
                 }
             }
+        }
+        if s.ptr && s.init != 0 && !is_null(a, s.init) {
+            set_ptr(a, mut g, D { ty: s.ty, r: s.rank, arr: no_arr(s.ty), ptr: true, colon: s.lenk == .Colon, cls: s.class && s.rank == 0, slot: nm }, s.init)?
         }
         g.leave_init(move saved)
         g.sc = save_sc
@@ -848,6 +881,8 @@ fn make_live(a: Ast, mut g: Gen, i: u32) fails { Bad } {
         init_der(a, mut g, s.ty.d, r.addr)?
     } else {
         r.addr = g.slot(lt(s.ty))
+        // Using an undefined variable is an error in the program, but it should not turn into a wild jump.
+        g.f.ents.push_str("  store ${lt(s.ty)} zeroinitializer, ptr ${r.addr}\n")
         early = true
     }
     // Procedures with internal procedures publish their variables through %frame.
@@ -885,10 +920,12 @@ fn dummy_stor(a: Ast, mut g: Gen, i: u32, s: Sym) -> Stor fails { Bad } {
         return r
     }
     if s.alloc || s.ptr {
-        if s.out && s.alloc && !s.opt {
+        if s.out && s.alloc {
+            let skip = g.when_present(s, "%a$j")
             let p = g.op("load ptr, ptr %a$j$DESC")
             g.ln("call void @free(ptr $p)")
             g.ln("store ptr null, ptr %a$j$DESC")
+            g.place(skip)
         }
         if s.lenk != .Colon && s.lenk != .Star { r.len = char_len(a, mut g, s)? } else if s.lenk == .Star { r.len = if s.rank > 0 { "" } else { "%l$j" } }
         return r
@@ -903,7 +940,11 @@ fn dummy_stor(a: Ast, mut g: Gen, i: u32, s: Sym) -> Stor fails { Bad } {
             g.store(s.ty, t, r.len, v)
             r.addr = t
         }
-        if s.out && s.ty.b == .Der && !s.opt { init_der(a, mut g, s.ty.d, r.addr)? }
+        if s.out && s.ty.b == .Der {
+            let skip = g.when_present(s, r.addr)
+            init_der(a, mut g, s.ty.d, r.addr)?
+            g.place(skip)
+        }
         return r
     }
     let d = r.addr.clone()
@@ -923,8 +964,24 @@ fn dummy_stor(a: Ast, mut g: Gen, i: u32, s: Sym) -> Stor fails { Bad } {
             x.st.push(g.word(d, 32 + 24 * q))
         }
     } else { bounds(a, mut g, s, mut x)? }
+    if s.out && s.ty.b == .Der && g.types[s.ty.d.to_u64()].init && !x.open_end {
+        let skip = g.when_present(s, x.base)
+        init_elems(a, mut g, x)?
+        g.place(skip)
+    }
     r.arr = .Some(move x)
     r
+}
+/// Opens a part to skip, up to the returned label, when the optional argument at `p` is absent.
+fn Gen.when_present(mut g: Gen, s: Sym, p: str) -> str {
+    let skip = g.lab("np")
+    if s.opt {
+        let c = g.op("icmp eq ptr $p, null")
+        let go = g.lab("pr")
+        g.cbr(c, skip, go)
+        g.place(go)
+    }
+    skip
 }
 
 // ---------------------------------------------------------------- procedures
@@ -950,7 +1007,8 @@ fn ret_type(g: Gen, p: u32) -> str {
     if i == 0 { return "void" }
     let s = g.syms[i.to_u64()].clone()
     if s.rank > 0 { return "void" }
-    if s.ptr { return "ptr" }
+    // A length or a dynamic type goes along with the address.
+    if s.ptr && s.ty.b != .Chr && !s.class { return "ptr" }
     if s.ty.b == .Chr || s.ty.b == .Der { "void" } else { rt(s.ty) }
 }
 
@@ -983,16 +1041,24 @@ fn gen_proc(a: Ast, mut g: Gen, p: u32) fails { Bad } {
         let q = s.at.clone()
         if s.rank > 0 {
             if q.arr is .Some(x) { g.set_desc("%res", x) } else { g.memcpy("%res", q.addr, "${16 + 24 * s.rank}") }
-        } else if s.ptr {
+        } else if s.ptr && s.class {
+            g.memcpy("%res", q.addr, "16")
+        } else if s.ptr && s.ty.b != .Chr {
             rv = g.op("load ptr, ptr ${q.addr}$DESC")
         } else if s.ty.b == .Chr {
-            if s.alloc { g.memcpy("%res", q.addr, "16") } else {
-                g.ln("store ptr ${q.addr}, ptr %res$DESC")
+            if (s.alloc || s.ptr) && s.lenk == .Colon { g.memcpy("%res", q.addr, "16") } else {
+                let at = if s.alloc || s.ptr { g.op("load ptr, ptr ${q.addr}$DESC") } else { q.addr.clone() }
+                g.ln("store ptr $at, ptr %res$DESC")
                 let l = g.gep("%res", "8")
                 g.ln("store i64 ${q.len}, ptr $l$DESC")
             }
         } else if s.alloc {
-            fail Bad { pos: s.pos, msg: "scalar ALLOCATABLE function results are not supported" }
+            if s.class { fail Bad { pos: s.pos, msg: "scalar CLASS ALLOCATABLE function results are not supported" } }
+            let at = g.op("load ptr, ptr ${q.addr}$DESC")
+            let ok = g.op("icmp ne ptr $at, null")
+            g.guard(ok, s.pos, "Allocatable function result '${s.name}' is not allocated")
+            if s.ty.b == .Der { g.memcpy("%res", at, "${size_of(g, s.ty)}") } else { rv = g.load(s.ty, at, "0").v }
+            g.ln("call void @free(ptr $at)")
         } else if s.ty.b != .Der {
             rv = g.load(s.ty, q.addr, "0").v
         }
@@ -1085,12 +1151,16 @@ fn data_nest(a: Ast, mut g: Gen, o: u32, t: Ty, tab: str, k: str) fails { Bad } 
         g.ln("store i64 $n, ptr $k")
         return
     }
-    let v = a.kid(o, 0)
-    let ty = ty_of(a, mut g, v)?.ty
-    let ad = des(a, mut g, v)?.addr
+    // The loop variable belongs to the statement, not to the procedure.
+    let ty = ty_of(a, mut g, a.kid(o, 0))?.ty
+    let save = g.sc
+    g.sc = g.scope(save, g.f.proc)
+    let ad = g.slot(lt(ty))
+    let _ = g.define(g.sc, Sym { name: a.s(a.kid(o, 0)), kind: .Var, ty, live: true, at: Stor { addr: ad.clone() }, pos: 1 })
     let l = do_open(a, mut g, ad, ty, a.kid(o, 1), a.kid(o, 2), a.kid(o, 3))?
     for x in a.rest(o, 4) { data_nest(a, mut g, x, t, tab, k)? }
     do_close(mut g, l)
+    g.sc = save
 }
 
 /// Assigns the variables of a scope's COMMON and EQUIVALENCE statements to shared blocks.
@@ -1116,6 +1186,10 @@ fn layout(a: Ast, mut g: Gen, sc: u32) fails { Bad } {
                 let i = g.local(sc, a.s(x))
                 let n = fixed_size(a, mut g, i, x)?
                 if g.syms[i.to_u64()].blk != 0 { fail bad(a, x, "'${a.s(x)}' is already in a COMMON block") }
+                // Padded like gfortran, so every variable is aligned.
+                let ty = g.syms[i.to_u64()].ty
+                let al = if ty.b == .Chr { 1 } else if ty.b == .Der { g.types[ty.d.to_u64()].align } else { ty.k.to_u64() }
+                at = align_up(at.to_u64(), al).to_i64()
                 g.syms[i.to_u64()].blk = b
                 g.syms[i.to_u64()].off = at
                 at += n
@@ -1244,6 +1318,12 @@ fn gen_data(a: Ast, mut g: Gen, d: u32) fails { Bad } {
             }
             let t = ty_of(a, mut g, o)?
             let q = des(a, mut g, o)?
+            if q.ptr {
+                if at == cnt.len() || cnt[at] != 1 { fail bad(a, o, "DATA needs one value for each pointer") }
+                set_ptr(a, mut g, q, val[at])?
+                at += 1
+                continue
+            }
             let n: i64 = 1
             if t.r > 0 { n = lit(product(mut g, q.arr)) ?? -1 }
             if n < 0 { fail bad(a, o, "DATA object needs constant shape") }

@@ -265,7 +265,12 @@ fn P.primary(mut p: P) -> u32 fails { Bad } {
     match p.t() {
         .Int => { p.adv(); return p.mk(.Int, s, [], pos) }
         .Real => { p.adv(); return p.mk(.Real, s, [], pos) }
-        .Str => { p.adv(); return p.mk(.Str, s, [], pos) }
+        .Str => {
+            p.adv()
+            let e = p.mk(.Str, s, [], pos)
+            if p.is("(") { return p.postfix(e)? }
+            return e
+        }
         .Name => {
             p.adv()
             let e = p.mk(.Name, s, [], pos)
@@ -1394,7 +1399,7 @@ fn P.simple(mut p: P) -> u32 fails { Bad } {
             let kids = p.io_items(f)?
             p.mk(.Print, "", kids, pos)
         }
-        "write" | "read" | "open" | "close" | "rewind" | "inquire" => {
+        "write" | "read" | "open" | "close" | "rewind" | "flush" | "inquire" => {
             p.adv()
             if w == "read" && !p.is("(") {
                 let f = if p.is("*") { p.star() } else { p.expr()? }
@@ -1405,12 +1410,12 @@ fn P.simple(mut p: P) -> u32 fails { Bad } {
                 return p.mk(.Read, "", kids, pos)
             }
             let ctl: Vec<u32> = []
-            if w == "rewind" && !p.is("(") { ctl.push(p.expr()?) } else { ctl = p.args()? }
+            if (w == "rewind" || w == "flush") && !p.is("(") { ctl.push(p.expr()?) } else { ctl = p.args()? }
             let c = p.mk(.List, "", ctl, pos)
             if w == "open" { return p.mk(.Open, "", [c], pos) }
             if w == "inquire" { return p.mk(.Inquire, "", [c], pos) }
             if w == "close" { return p.mk(.Close, "", [c], pos) }
-            if w == "rewind" { return p.mk(.Rewind, "", [c], pos) }
+            if w == "rewind" || w == "flush" { return p.mk(.Rewind, w, [c], pos) }
             let kids = p.io_items(c)?
             p.mk(if w == "write" { .Write } else { .Read }, "", kids, pos)
         }

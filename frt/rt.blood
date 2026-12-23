@@ -120,7 +120,7 @@ priv fn die(st: [u64], msg: str) needs { C, std.Unsafe } {
 }
 
 @export("frt_flush") pub fn flush(st: [u64]) {
-    provide { C } { let _ = C.fflush(st[OUT]) }
+    provide { C } { let _ = C.fflush(0) } // every open unit
 }
 @export("frt_exit") pub fn exit(st: [u64], code: i64) {
     provide { C } {
@@ -395,7 +395,7 @@ priv fn field(mut st: [u64], s: [u8], w: u64) needs { C, std.Unsafe } {
 priv fn end_record(mut st: [u64], newline: bool) needs { C, std.Unsafe } {
     if st[FILE] != 0 {
         if !newline { pad_to_pos(mut st) }
-        let _ = C.fwrite(st[REC], 1, st[LEN], st[FILE])
+        if C.fwrite(st[REC], 1, st[LEN], st[FILE]) < st[LEN] { fail_io(mut st, 5003, "Cannot write to this unit") }
         if newline { emit(st[FILE], "\n") }
     } else {
         if st[ICNT] == 0 {
@@ -553,6 +553,8 @@ priv fn fch(st: [u64]) -> u8 needs { std.Unsafe } {
     if c >= 'A' && c <= 'Z' { c + 32 } else { c }
 }
 priv fn fnum(mut st: [u64], none: u64) -> u64 needs { std.Unsafe } {
+    // Blanks do not count, not even inside an edit descriptor.
+    while fch(st) == ' ' { st[FPOS] += 1 }
     let c = fch(st)
     if c < '0' || c > '9' { return none }
     let v: u64 = 0
@@ -584,7 +586,10 @@ priv fn next_edit(mut st: [u64], want: bool, reading: bool) needs { C, std.Unsaf
         }
         if c == 0 || (c == ')' && st[DEPTH] == 0) {
             if !want { return }
-            if st[USED] == 0 { die(st, "Format has no data descriptor for the remaining items") }
+            if st[USED] == 0 {
+                fail_io(mut st, 5006, "Format has no data descriptor for the remaining items")
+                return
+            }
             new_record(mut st, reading)
             st[FPOS] = st[REVERT]
             st[USED] = 0
@@ -617,7 +622,10 @@ priv fn next_edit(mut st: [u64], want: bool, reading: bool) needs { C, std.Unsaf
         if c == '\'' || c == '"' {
             let i = st[FPOS] + 1
             loop {
-                if i >= st[FLEN] { die(st, "Unterminated character constant in format string") }
+                if i >= st[FLEN] {
+                    fail_io(mut st, 5006, "Unterminated character constant in format string")
+                    return
+                }
                 let ch = peek(st[FMT] + i)
                 if ch == c {
                     if i + 1 < st[FLEN] && peek(st[FMT] + i + 1) == c { i += 1 } else { break }
@@ -672,6 +680,7 @@ priv fn next_edit(mut st: [u64], want: bool, reading: bool) needs { C, std.Unsaf
                 let kind = c
                 let d = fch(st)
                 if c == 'b' && (d == 'n' || d == 'z') {
+                    if reading && d == 'z' { die(st, "BZ editing is not supported in input") }
                     st[FPOS] += 1
                     continue
                 }
@@ -695,13 +704,15 @@ priv fn next_edit(mut st: [u64], want: bool, reading: bool) needs { C, std.Unsaf
                     st[FPOS] += 1
                     st[EE] = fnum(mut st, NONE)
                 }
-                if st[EW] == NONE && c != 'a' && c != 'l' { die(st, "Nonnegative width required in format") }
-                if n == 0 { die(st, "Zero repeat count not allowed in format") }
+                if st[EW] == NONE && c != 'a' && c != 'l' { fail_io(mut st, 5006, "Nonnegative width required in format") }
+                if n == 0 { fail_io(mut st, 5006, "Zero repeat count not allowed in format") }
                 st[REP] = n - 1
                 st[USED] = 1
                 return
             }
-            _ => die(st, "Unexpected element in format")
+            // An extension: stay on this line.
+            '$' => if !reading { st[ADV] = 0 }
+            _ => fail_io(mut st, 5006, "Unexpected element in format")
         }
     }
 }
