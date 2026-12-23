@@ -67,6 +67,9 @@ pub struct Sym {
     slot: u32 = 0
     glob: bool = false
     live: bool = false
+    /// Shared storage from COMMON or EQUIVALENCE: 1-based index into `Gen.blocks`, and byte offset.
+    blk: u32 = 0
+    off: i64 = 0
     at: Stor = Stor {}
 }
 
@@ -78,6 +81,9 @@ pub struct Scope {
     module: bool = false
     order: Vec<u32> = []
     data: Vec<u32> = []
+    /// COMMON and EQUIVALENCE statements.
+    shared: Vec<u32> = []
+    save_all: bool = false
 }
 
 pub struct Proc {
@@ -108,8 +114,10 @@ pub struct Field {
     /// Character length; -1 when deferred.
     len: i64
     init: u32
+    class: bool = false
 }
-pub struct Bound { name: str, target: str, nopass: bool, pos: u64 }
+/// A type-bound procedure; `targets` holds the candidates of a GENERIC binding.
+pub struct Bound { name: str, target: str, how: str, pos: u64, targets: Vec<str> = [] }
 pub struct DT {
     name: str
     scope: u32
@@ -119,7 +127,11 @@ pub struct DT {
     parent: u32 = 0
     init: bool = false
     owns: bool = false
+    abstract_: bool = false
+    done: bool = false
 }
+/// A storage block shared by several variables.
+pub struct Block { name: str, size: u64 }
 
 pub struct Loop { name: str, exit: str, cycle: str, is_do: bool }
 
@@ -154,6 +166,9 @@ pub struct Gen {
     generics: Vec<Vec<u32>>
     modules: Map<str, u32>
     externals: Map<str, u32>
+    blocks: Vec<Block>
+    /// Storage is accessed as more than one type, so type-based alias information would be wrong.
+    pun: bool
     tys: Vec<Option<TR>>
     strs: Map<str, str>
     decls: Set<str>
@@ -169,7 +184,7 @@ pub fn Gen.new(nodes: u64, checks: bool) -> Gen {
         out: std.bytes.Bytes.new(), glob: std.bytes.Bytes.new(), f: Fn.new(0),
         syms: [Sym { name: "", kind: .Var }], scopes: [Scope { names: Map.new(), up: 0, proc: 0 }], sc: 0,
         procs: [Proc { name: "", link: "", node: 0, scope: 0 }], types: [DT { name: "", scope: 0 }], generics: [],
-        modules: Map.new(), externals: Map.new(), tys, strs: Map.new(), decls: Set.new(), nglob: 0, ninit: 0, checks,
+        modules: Map.new(), externals: Map.new(), blocks: [], pun: false, tys, strs: Map.new(), decls: Set.new(), nglob: 0, ninit: 0, checks,
     }
 }
 
@@ -178,7 +193,7 @@ pub const INT8: Ty = Ty { b: .Int, k: 8, d: 0 }
 pub const LOG4: Ty = Ty { b: .Log, k: 4, d: 0 }
 pub const CHR: Ty = Ty { b: .Chr, k: 1, d: 0 }
 /// The runtime state argument every library call starts with.
-pub const ST: str = "ptr @st, i64 200"
+pub const ST: str = "ptr @st, i64 300"
 
 pub fn bad(a: Ast, e: u32, msg: str) -> Bad { Bad { pos: a.pos(e), msg: msg.clone() } }
 
@@ -260,6 +275,11 @@ fn Gen.mul(mut g: Gen, a: str, b: str) -> str {
     if is_lit(b, 1) { return a.clone() }
     if lit(a) is .Some(x) && lit(b) is .Some(y) { return "${x.wrapping_mul(y)}" }
     g.op("mul nsw i64 $a, $b")
+}
+fn Gen.sdiv(mut g: Gen, a: str, b: str) -> str {
+    if is_lit(b, 1) { return a.clone() }
+    if lit(a) is .Some(x) && lit(b) is .Some(y) && y != 0 { return "${if y == -1 { x.wrapping_neg() } else { x / y }}" }
+    g.op("sdiv i64 $a, $b")
 }
 /// max(a, 0)
 fn Gen.pos0(mut g: Gen, a: str) -> str {
@@ -461,7 +481,7 @@ fn pow_i(b: i64, n: i64) -> i64 {
 
 /// Folds a constant integer expression; `.None` when it is not one.
 fn cint(a: Ast, mut g: Gen, e: u32) -> Option<i64> fails { Bad } {
-    if e == 0 { return .None }
+    if e == 0 || ((a.k(e) == .Bin || a.k(e) == .Un) && real_node(a, mut g, e)? != e) { return .None }
     match a.k(e) {
         .Int => {
             let (s, k) = split_kind(a, mut g, e)?
@@ -675,15 +695,55 @@ fn find_field(g: Gen, d: u32, name: str) -> Option<Field> {
     for f in g.types[d.to_u64()].fields { if f.name == name { return .Some(f.clone()) } }
     .None
 }
-fn find_bound(a: Ast, mut g: Gen, d: u32, name: str) -> Head fails { Bad } {
+/// Whether type `t` is `anc` or extends it.
+fn descends(g: Gen, t: u32, anc: u32) -> bool {
+    let x = t
+    while x != 0 && x != anc { x = g.types[x.to_u64()].parent }
+    x == anc
+}
+fn fits(g: Gen, t: Ty, f: Ty, class: bool) -> bool { t == f || (class && t.b == .Der && f.b == .Der && descends(g, t.d, f.d)) }
+/// Every type extending `d`, `d` itself excluded.
+fn heirs(g: Gen, d: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 1..g.types.len() { if i != d.to_u64() && descends(g, i.to_u32(), d) { out.push(i.to_u32()) } }
+    out
+}
+/// Whether `e` denotes a scalar whose type may differ from its declared one.
+fn is_class(a: Ast, mut g: Gen, e: u32) -> bool fails { Bad } {
+    match a.k(e) {
+        .Name => {
+            let i = g.find(a.s(e))
+            i != 0 && g.syms[i.to_u64()].class && g.syms[i.to_u64()].rank == 0
+        }
+        .Comp => if Gen.field(a, mut g, e)? is .Some(f) { f.class && f.rank == 0 } else { false }
+        _ => false
+    }
+}
+
+/// `e` is the referencing call, used to choose among the candidates of a generic binding.
+fn find_bound(a: Ast, mut g: Gen, d: u32, name: str, e: u32) -> Head fails { Bad } {
     let t = d
     while t != 0 {
         for i in 0..g.types[t.to_u64()].binds.len() {
             let b = g.types[t.to_u64()].binds[i].clone()
             if b.name == name {
+                if b.targets.len() > 0 {
+                    for w in b.targets {
+                        let h = find_bound(a, mut g, d, w, 0)?
+                        if e == 0 { return h }
+                        if h is .Bound(q) && accepts(a, mut g, e, q, a.kid(a.kid(e, 0), 0))? { return h }
+                        if h is .Fun(q) && accepts(a, mut g, e, q, 0)? { return h }
+                    }
+                    fail bad(a, e, "no specific binding of generic '$name' matches these arguments")
+                }
                 let y = g.local(g.types[t.to_u64()].scope, b.target)
-                if y == 0 || g.syms[y.to_u64()].kind != .Proc { fail Bad { pos: b.pos, msg: "'${b.target}' must be a module procedure" } }
-                return if b.nopass { .Fun(g.syms[y.to_u64()].ix) } else { .Bound(g.syms[y.to_u64()].ix) }
+                if y == 0 || g.syms[y.to_u64()].kind != .Proc { fail Bad { pos: b.pos, msg: "'${b.target}' must be ${if b.how == "deferred" { "an abstract interface" } else { "a module procedure" }}" } }
+                let q = g.syms[y.to_u64()].ix
+                if b.how == "nopass" { return .Fun(q) }
+                let as_ = g.procs[q.to_u64()].args.clone()
+                if as_.len() == 0 { fail Bad { pos: b.pos, msg: "'${b.target}' has no passed-object argument" } }
+                if b.how.starts_with("pass ") && b.how != "pass ${g.syms[as_[0].to_u64()].name}" { fail Bad { pos: b.pos, msg: "only the first argument can be the passed object" } }
+                return .Bound(q)
             }
         }
         t = g.types[t.to_u64()].parent
@@ -696,13 +756,29 @@ fn head(a: Ast, mut g: Gen, e: u32) -> Head fails { Bad } {
     if a.k(b) == .Comp {
         if Gen.field(a, mut g, b)? is .Some(_) { return .Data }
         let t = ty_of(a, mut g, a.kid(b, 0))?.ty
-        let h = find_bound(a, mut g, t.d, a.s(b))?
+        let h = find_bound(a, mut g, t.d, a.s(b), e)?
         if h == .Data { fail bad(a, b, "'${a.s(b)}' is not a member of ${g.ty_name(t)}") }
         return h
     }
     if a.k(b) != .Name { return .Data }
     let nm = a.s(b)
     let i = g.find(nm)
+    if nm.contains("(") {
+        // Operators bound to a type work wherever its objects do.
+        for x in a.rest(e, 1) {
+            let t = ty_of(a, mut g, x)?.ty.d
+            while t != 0 {
+                let j = g.local(g.types[t.to_u64()].scope, nm)
+                if j != 0 && j != i {
+                    for si in g.generics[g.syms[j.to_u64()].ix.to_u64()].clone() {
+                        if accepts(a, mut g, e, g.syms[si.to_u64()].ix, 0)? { return .Fun(g.syms[si.to_u64()].ix) }
+                    }
+                }
+                t = g.types[t.to_u64()].parent
+            }
+        }
+        if i == 0 { fail bad(a, b, "no ${nm.replace("(", " ").replace(")", "")} is defined for these operands") }
+    }
     if i == 0 {
         if (g.externals.get(nm) ?? 0) != 0 { return .Fun(g.externals.get(nm) ?? 0) }
         if is_intrinsic(nm) { return .Intr }
@@ -718,12 +794,38 @@ fn head(a: Ast, mut g: Gen, e: u32) -> Head fails { Bad } {
             if s.result && g.procs[g.scopes[s.scope.to_u64()].proc.to_u64()].name == nm && (s.rank == 0 || a.n[e.to_u64()].kids.len() - 1 != s.rank.to_u64()) {
                 return .Fun(g.scopes[s.scope.to_u64()].proc)
             }
-            if s.rank > 0 || (s.ty.b == .Chr && !s.external) { return .Data }
-            if (g.externals.get(nm) ?? 0) != 0 { return .Fun(g.externals.get(nm) ?? 0) }
+            if s.rank > 0 { return .Data }
+            // `character(5) :: f` may declare the result type of an external function.
+            let sub_ = s.ty.b == .Chr && a.n[e.to_u64()].kids.len() == 2 && a.k(a.kid(e, 1)) == .Range
+            if !s.dummy && !sub_ && (g.externals.get(nm) ?? 0) != 0 { return .Fun(g.externals.get(nm) ?? 0) }
+            if s.ty.b == .Chr && !s.external { return .Data }
             if is_intrinsic(nm) && !s.dummy { return .Intr }
             fail bad(a, b, "'$nm' is not an array or a function")
         }
     }
+}
+
+/// Whether the arguments of call `e` match procedure `ix`; `self_` is a passed object or 0.
+fn accepts(a: Ast, mut g: Gen, e: u32, ix: u32, self_: u32) -> bool fails { Bad } {
+    let p = g.procs[ix.to_u64()].clone()
+    let used: u64 = 0
+    let first: u64 = if self_ != 0 { 1 } else { 0 }
+    for j in first..p.args.len() {
+        let f = g.syms[p.args[j].to_u64()].clone()
+        let x = iarg(a, e, j - first, f.name)
+        if x == 0 {
+            if !f.opt { return false }
+            continue
+        }
+        used += 1
+        let t = ty_of(a, mut g, x)?
+        if t.ty.b == .Proc || f.external {
+            if t.ty.b != .Proc || !f.external { return false }
+            continue
+        }
+        if !fits(g, t.ty, f.ty, f.class) || (t.r != f.rank && !(p.elemental && f.rank == 0)) { return false }
+    }
+    used == a.n[e.to_u64()].kids.len() - 1
 }
 
 /// Generic resolution by type, kind and rank.
@@ -732,25 +834,7 @@ fn pick(a: Ast, mut g: Gen, e: u32, gi: u32, name: str) -> u32 fails { Bad } {
     for si in cands {
         let y = g.syms[si.to_u64()].clone()
         if y.kind != .Proc { continue }
-        let p = g.procs[y.ix.to_u64()].clone()
-        let used: u64 = 0
-        let ok = true
-        for j in 0..p.args.len() {
-            let f = g.syms[p.args[j].to_u64()].clone()
-            let x = iarg(a, e, j, f.name)
-            if x == 0 {
-                if !f.opt { ok = false }
-                continue
-            }
-            used += 1
-            let t = ty_of(a, mut g, x)?
-            if t.ty.b == .Proc || f.external {
-                if t.ty.b != .Proc || !f.external { ok = false }
-                continue
-            }
-            if t.ty != f.ty || (t.r != f.rank && !(p.elemental && f.rank == 0)) { ok = false }
-        }
-        if ok && used == a.n[e.to_u64()].kids.len() - 1 { return y.ix }
+        if accepts(a, mut g, e, y.ix, 0)? { return y.ix }
     }
     fail bad(a, e, "no specific procedure of generic '$name' matches these arguments")
 }
@@ -772,10 +856,22 @@ fn Gen.ret(g: Gen, p: u32) -> TR {
     TR { ty: g.syms[r.to_u64()].ty, r: g.syms[r.to_u64()].rank }
 }
 
+/// The call standing for `e` when `e` is an operator that only a user definition gives a meaning, else `e`.
+fn real_node(a: Ast, mut g: Gen, e: u32) -> u32 fails { Bad } {
+    let n = a.n[e.to_u64()].kids.len()
+    if !((a.k(e) == .Bin && n == 3) || (a.k(e) == .Un && n == 2)) { return e }
+    let ok = try {
+        let _ = type_expr(a, mut g, e)?
+        true
+    } catch { _ => false }
+    if ok { e } else { a.kid(e, n - 1) }
+}
+
 /// Memoized type and rank of an expression. Emits no code.
 fn ty_of(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
     if g.tys[e.to_u64()] is .Some(t) { return t }
-    let t = type_expr(a, mut g, e)?
+    let x = real_node(a, mut g, e)?
+    let t = type_expr(a, mut g, x)?
     g.tys[e.to_u64()] = .Some(t)
     t
 }
@@ -865,7 +961,7 @@ fn type_expr(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
         .Comp => {
             let .Some(f) = Gen.field(a, mut g, e)? else {
                 let t = ty_of(a, mut g, a.kid(e, 0))?.ty
-                if find_bound(a, mut g, t.d, a.s(e))? != .Data { return tr(.Proc, 0) }
+                if find_bound(a, mut g, t.d, a.s(e), 0)? != .Data { return tr(.Proc, 0) }
                 fail bad(a, e, "'${a.s(e)}' is not a member of ${g.ty_name(t)}")
             }
             let b = ty_of(a, mut g, a.kid(e, 0))?

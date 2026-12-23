@@ -15,6 +15,8 @@ pub struct D {
     alloc: bool = false
     ptr: bool = false
     colon: bool = false
+    /// Polymorphic: `len` holds the dynamic type.
+    cls: bool = false
 }
 fn no_arr(ty: Ty) -> Arr { Arr { ty, base: "", el: "0" } }
 
@@ -325,6 +327,7 @@ fn des(a: Ast, mut g: Gen, e: u32) -> D fails { Bad } {
             d.alloc = s.alloc
             d.ptr = s.ptr
             d.colon = s.lenk == .Colon
+            d.cls = s.class && s.rank == 0
             if s.alloc || s.ptr {
                 deref(mut g, mut d, st.addr, st.len)
             } else if s.rank > 0 {
@@ -352,6 +355,7 @@ fn des(a: Ast, mut g: Gen, e: u32) -> D fails { Bad } {
             d.alloc = f.alloc
             d.ptr = f.ptr
             d.colon = f.len < 0
+            d.cls = f.class && f.rank == 0
             if f.alloc || f.ptr {
                 deref(mut g, mut d, p, "${f.len}")
             } else if f.rank > 0 {
@@ -392,7 +396,7 @@ fn deref(mut g: Gen, mut d: D, slot: str, len: str) {
         d.len = d.arr.el.clone()
     } else {
         d.addr = g.op("load ptr, ptr $slot$DESC")
-        if d.colon { d.len = g.word(slot, 8) }
+        if d.colon || d.cls { d.len = g.word(slot, 8) }
     }
 }
 
@@ -436,7 +440,7 @@ fn subscript(a: Ast, mut g: Gen, e: u32, x: Arr, args: Vec<u32>, mut d: D) fails
             }
             let n = g.sub(hi, lo)
             n = g.add(n, st)
-            if !is_lit(st, 1) { n = if is_lit(st, -1) { g.sub("0", n) } else { g.op("sdiv i64 $n, $st") } }
+            n = g.sdiv(n, st)
             n = g.pos0(n)
             let o = g.sub(lo, x.lb[j])
             if g.checks && !free_end && !(a.kid(q, 0) == 0 && a.kid(q, 1) == 0) {
@@ -497,8 +501,9 @@ fn new_arr(mut g: Gen, ty: Ty, el: str, ext: Vec<str>) -> Arr {
 }
 
 /// Evaluates array leaves and scalar parts of `e` so `ev` can index into it.
-fn prep(a: Ast, mut g: Gen, e: u32) fails { Bad } {
-    if e == 0 { return }
+fn prep(a: Ast, mut g: Gen, e0: u32) fails { Bad } {
+    if e0 == 0 { return }
+    let e = real_node(a, mut g, e0)?
     let t = ty_of(a, mut g, e)?
     if t.ty.b == .Proc { return }
     if t.r == 0 {
@@ -518,7 +523,7 @@ fn prep(a: Ast, mut g: Gen, e: u32) fails { Bad } {
             let h = head(a, mut g, e)?
             let deep = match h {
                 .Fun(p) | .Bound(p) => g.procs[p.to_u64()].elemental
-                .Intr => is_elemental(a.s(a.kid(e, 0)))
+                .Intr => is_elemental(iname(a, e))
                 _ => false
             }
             if deep {
@@ -533,7 +538,8 @@ fn prep(a: Ast, mut g: Gen, e: u32) fails { Bad } {
 }
 
 /// Extents of a prepared array expression.
-fn shape(a: Ast, mut g: Gen, e: u32) -> Vec<str> fails { Bad } {
+fn shape(a: Ast, mut g: Gen, e0: u32) -> Vec<str> fails { Bad } {
+    let e = real_node(a, mut g, e0)?
     if g.f.arrs.get_view(e) is .Some(x) { return x.ext.clone() }
     for x in a.rest(e, if a.k(e) == .Call { 1 } else { 0 }) {
         let y = if a.k(x) == .Kw { a.kid(x, 0) } else { x }
@@ -543,7 +549,8 @@ fn shape(a: Ast, mut g: Gen, e: u32) -> Vec<str> fails { Bad } {
 }
 
 /// Evaluates an array expression into contiguous temporary storage.
-fn materialize(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
+fn materialize(a: Ast, mut g: Gen, e0: u32) -> Arr fails { Bad } {
+    let e = real_node(a, mut g, e0)?
     let t = ty_of(a, mut g, e)?
     prep(a, mut g, e)?
     let ext = shape(a, mut g, e)?
@@ -565,7 +572,8 @@ fn materialize(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
 }
 
 /// An array expression as an addressable view; only designators alias their variable.
-fn arr(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
+fn arr(a: Ast, mut g: Gen, e0: u32) -> Arr fails { Bad } {
+    let e = real_node(a, mut g, e0)?
     let t = ty_of(a, mut g, e)?
     match a.k(e) {
         .Name | .Comp => des(a, mut g, e)?.arr
@@ -579,12 +587,14 @@ fn arr(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
                 if g.procs[p.to_u64()].elemental { return materialize(a, mut g, e)? }
                 let v = call(a, mut g, e, p, [])?
                 let x = g.read_desc(t.ty, v.v, t.r)
+                // A pointer result belongs to whatever it points at.
+                if g.syms[g.procs[p.to_u64()].res.to_u64()].ptr { return x }
                 let n = g.mul(product(mut g, x), x.el)
                 g.f.used = true
                 x.base = g.op("call ptr @frt_adopt($ST, ptr ${x.base}, i64 $n)")
                 x
             }
-            .Intr => if is_elemental(a.s(a.kid(e, 0))) { materialize(a, mut g, e)? } else { intr_arr(a, mut g, e)? }
+            .Intr => if is_elemental(iname(a, e)) { materialize(a, mut g, e)? } else { intr_arr(a, mut g, e)? }
             .Ctor(_) => fail bad(a, e, "structure constructor is not an array")
         }
         _ => materialize(a, mut g, e)?
@@ -610,7 +620,7 @@ fn gather(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
             if a.kid(q, 1) != 0 { hi = int_arg(a, mut g, a.kid(q, 1))? }
             if a.kid(q, 2) != 0 { st = int_arg(a, mut g, a.kid(q, 2))? }
             let n = g.add(g.sub(hi, lo), st)
-            if !is_lit(st, 1) { n = g.op("sdiv i64 $n, $st") }
+            n = g.sdiv(n, st)
             ext.push(g.pos0(n))
         } else if ty_of(a, mut g, q)?.r > 0 {
             v = arr(a, mut g, q)?
@@ -748,7 +758,7 @@ fn do_open(a: Ast, mut g: Gen, addr: str, ty: Ty, lo: u32, hi: u32, st: u32) -> 
     g.store(ty, addr, "0", w)
     let n = g.sub(h, g.i64_of(l))
     n = g.add(n, s)
-    if !is_lit(s, 1) { n = if is_lit(s, -1) { g.sub("0", n) } else { g.op("sdiv i64 $n, $s") } }
+    n = g.sdiv(n, s)
     let c = g.slot("i64")
     g.ln("store i64 $n, ptr $c")
     let d = DoL { head: g.lab("dh"), exit: g.lab("dx"), latch: g.lab("dl"), cnt: c, addr: addr.clone(), step: s, ty }
@@ -777,7 +787,8 @@ fn do_close(mut g: Gen, d: DoL) {
 
 // ---------------------------------------------------------------- scalar evaluation
 
-fn ev(a: Ast, mut g: Gen, e: u32, ix: Vec<str>) -> Val fails { Bad } {
+fn ev(a: Ast, mut g: Gen, e0: u32, ix: Vec<str>) -> Val fails { Bad } {
+    let e = real_node(a, mut g, e0)?
     if ix.len() > 0 {
         if ty_of(a, mut g, e)?.r == 0 {
             if g.f.vals.get_cloned(e) is .Some(v) { return v }
@@ -906,9 +917,13 @@ fn structure(a: Ast, mut g: Gen, e: u32, d: u32) -> Val fails { Bad } {
         if f.ptr {
             if a.k(x) == .Call && a.k(a.kid(x, 0)) == .Name && a.s(a.kid(x, 0)) == "null" { continue }
             let y = des(a, mut g, x)?
-            if f.rank > 0 { g.set_desc(q, y.arr) } else { g.ln("store ptr ${y.addr}, ptr $q$DESC") }
+            if !fits(g, y.ty, f.ty, f.class) || y.r != f.rank { fail bad(a, x, "pointer component '${f.name}' has a different type or rank") }
+            if f.rank > 0 { g.set_desc(q, y.arr) } else {
+                g.ln("store ptr ${y.addr}, ptr $q$DESC")
+                if f.class { g.set_word(q, if y.cls { y.len } else { "${y.ty.d}" }) }
+            }
         } else if f.alloc {
-            let r = D { ty: f.ty, r: f.rank, arr: no_arr(f.ty), alloc: true, colon: f.len < 0, slot: q.clone(), len: "${f.len}" }
+            let r = D { ty: f.ty, r: f.rank, arr: no_arr(f.ty), alloc: true, colon: f.len < 0, cls: f.class && f.rank == 0, slot: q.clone(), len: "${f.len}" }
             assign_alloc(a, mut g, r, x)?
         } else if f.rank > 0 {
             fill(a, mut g, field_arr(g, f, q), x, "${f.len}")?
@@ -963,9 +978,14 @@ fn Gen.copy_der(mut g: Gen, t: Ty, d: str, s: str) {
                 x = g.read_desc(f.ty, p, f.rank)
                 n = g.mul(product(mut g, x), x.el)
             } else if f.ty.b == .Chr { n = if f.len < 0 { g.word(p, 8) } else { "${f.len}" } }
+            let id = ""
+            if f.class && f.rank == 0 {
+                id = g.word(p, 8)
+                n = g.class_size(f.ty.d, id)
+            }
             let m = g.op("call ptr @calloc(i64 1, i64 ${g.add(n, "1")})")
             g.ln("store ptr $m, ptr $q$DESC")
-            if f.ty.b == .Der && g.types[f.ty.d.to_u64()].owns {
+            if id != "" { g.copy_class(f.ty.d, id, m, src) } else if f.ty.b == .Der && g.types[f.ty.d.to_u64()].owns {
                 if f.rank > 0 {
                     let y = Arr { ty: x.ty, base: m, el: x.el.clone(), lb: x.lb.clone(), ext: x.ext.clone(), st: x.st.clone() }
                     let ix = g.open_loops(x.ext)
@@ -995,6 +1015,54 @@ fn Gen.copy_der(mut g: Gen, t: Ty, d: str, s: str) {
     g.out.push_str("  ret void\n}\n")
 }
 
+/// Writes the second word of a scalar slot: a deferred length or a dynamic type.
+fn Gen.set_word(mut g: Gen, slot: str, v: str) {
+    let q = g.gep(slot, "8")
+    g.ln("store i64 $v, ptr $q$DESC")
+}
+/// Size of an object whose dynamic type `id` is `d` or one of its extensions.
+fn Gen.class_size(mut g: Gen, d: u32, id: str) -> str {
+    let n = "${g.types[d.to_u64()].size}"
+    for t in heirs(g, d) {
+        let c = g.op("icmp eq i64 $id, $t")
+        n = g.op("select i1 $c, i64 ${g.types[t.to_u64()].size}, i64 $n")
+    }
+    n
+}
+/// Copies an object according to its dynamic type.
+fn Gen.copy_class(mut g: Gen, d: u32, id: str, to: str, from: str) {
+    let done = g.lab("cd")
+    for t in heirs(g, d) {
+        let c = g.op("icmp eq i64 $id, $t")
+        let y = g.lab("cy")
+        let n = g.lab("cn")
+        g.cbr(c, y, n)
+        g.place(y)
+        g.copy_der(Ty { b: .Der, k: 0, d: t }, to, from)
+        g.br(done)
+        g.place(n)
+    }
+    g.copy_der(Ty { b: .Der, k: 0, d }, to, from)
+    g.place(done)
+}
+
+/// The implementation for the dynamic type `id` of the object in `b`, a type-bound reference.
+fn dispatch(a: Ast, mut g: Gen, e: u32, b: u32, p: u32, fun: str, id: str) -> str fails { Bad } {
+    let d = ty_of(a, mut g, a.kid(b, 0))?.ty.d
+    let f = fun.clone()
+    for t in heirs(g, d) {
+        if g.types[t.to_u64()].abstract_ { continue }
+        let h = find_bound(a, mut g, t, a.s(b), e)?
+        let q = match h { .Bound(x) | .Fun(x) => x, _ => 0 }
+        if q == p { continue }
+        if !g.procs[q.to_u64()].body { fail bad(a, b, "type '${g.types[t.to_u64()].name}' does not define the deferred binding '${a.s(b)}'") }
+        if g.procs[q.to_u64()].args.len() != g.procs[p.to_u64()].args.len() { fail bad(a, b, "overriding binding '${a.s(b)}' has a different interface") }
+        let c = g.op("icmp eq i64 $id, $t")
+        f = g.op("select i1 $c, ptr ${g.procs[q.to_u64()].link}, ptr $f")
+    }
+    f
+}
+
 // ---------------------------------------------------------------- calls
 
 /// The code address and host frame of the procedure `p` named by node `b`.
@@ -1018,17 +1086,35 @@ fn callee(a: Ast, mut g: Gen, b: u32, p: u32) -> (str, str) fails { Bad } {
 struct Unpack { d: str, p: str, r: u32 }
 
 /// Calls procedure `p` for node `e`. Array results come back as a descriptor address.
-fn call(a: Ast, mut g: Gen, e: u32, p0: u32, ix: Vec<str>) -> Val fails { Bad } {
+fn call(a: Ast, mut g: Gen, e: u32, p: u32, ix: Vec<str>) -> Val fails { Bad } {
+    let v = call_raw(a, mut g, e, p, ix)?
+    let r = g.ret(p)
+    if r.r == 0 && r.ty.b != .None && g.syms[g.procs[p.to_u64()].res.to_u64()].ptr { g.load(r.ty, v.v, "0") } else { v }
+}
+/// The same, leaving a scalar POINTER result as an address.
+fn call_raw(a: Ast, mut g: Gen, e: u32, p0: u32, ix: Vec<str>) -> Val fails { Bad } {
     let p = p0
     // An interface or EXTERNAL name stands for the definition when there is one.
     let b = a.kid(e, 0)
-    let (fun, host) = callee(a, mut g, b, p)?
+    let virtual = a.k(b) == .Comp && is_class(a, mut g, a.kid(b, 0))?
+    let fun = "null"
+    let host = "null"
+    if virtual && !g.procs[p.to_u64()].body { } else {
+        let c = callee(a, mut g, b, p)?
+        fun = c.0
+        host = c.1
+    }
     if !g.procs[p.to_u64()].body && fun.starts_with("@") { p = g.externals.get(g.procs[p.to_u64()].name) ?? p }
     let pr = g.procs[p.to_u64()].clone()
     let nargs = a.n[e.to_u64()].kids.len() - 1
     let self_: u32 = 0
     let bound = head(a, mut g, e)?
+    let dyn_ = ""
     if bound is .Bound(_) { self_ = a.kid(b, 0) }
+    else if virtual {
+        let t = ty_of(a, mut g, a.kid(b, 0))?.ty
+        if find_bound(a, mut g, t.d, a.s(b), e)? != .Data { dyn_ = des(a, mut g, a.kid(b, 0))?.len }
+    }
     let text = "ptr $host"
     let post: Vec<Unpack> = []
     let ret = g.ret(p)
@@ -1052,15 +1138,21 @@ fn call(a: Ast, mut g: Gen, e: u32, p0: u32, ix: Vec<str>) -> Val fails { Bad } 
             if self_ != 0 { x = if j == 0 { self_ } else { iarg(a, e, j - 1, s.name) } } else { x = iarg(a, e, j, s.name) }
             if x == 0 {
                 if !s.opt { fail bad(a, e, "missing actual argument for '${s.name}' in call to '${pr.name}'") }
-                text.push(if s.external { ", ptr null, ptr null" } else if s.ty.b == .Chr && s.rank == 0 { ", ptr null, i64 0" } else { ", ptr null" })
+                text.push(if s.external { ", ptr null, ptr null" } else if has_len(s) { ", ptr null, i64 0" } else { ", ptr null" })
                 continue
             }
             if !(self_ != 0 && j == 0) { used += 1 }
             let shape_ = s.rank > 0 && !s.alloc && !s.ptr && a.s(a.kid(s.dims, 0)) == ":"
-            text.push(", ${arg(a, mut g, s, x, ix, mut post, shape_)?}")
+            let w = arg(a, mut g, s, x, ix, mut post, shape_)?
+            if self_ != 0 && j == 0 && virtual {
+                if !s.class { fail bad(a, b, "the passed-object argument of '${pr.name}' must be CLASS") }
+                dyn_ = w[(w.rfind("i64 ") ?? 0) + 4..].clone()
+            }
+            text.push(", $w")
         }
         if used != nargs { fail bad(a, e, "too many or unknown arguments in call to '${pr.name}'") }
     }
+    if virtual && dyn_ != "" { fun = dispatch(a, mut g, e, b, p, fun, dyn_)? }
     let rty = ret_type(g, p)
     let r = Val { ty: ret.ty, v: out.clone() }
     if rty == "void" { g.ln("call void $fun($text)") } else { r.v = g.op("call $rty $fun($text)") }
@@ -1070,14 +1162,13 @@ fn call(a: Ast, mut g: Gen, e: u32, p0: u32, ix: Vec<str>) -> Val fails { Bad } 
         r.len = g.word(out, 8)
         g.f.used = true
         r.v = g.op("call ptr @frt_adopt($ST, ptr $q, i64 ${r.len})")
-    } else if rty == "ptr" {
-        r = g.load(ret.ty, r.v, "0")
     }
     r
 }
 
 fn arg(a: Ast, mut g: Gen, s: Sym, x: u32, ix: Vec<str>, mut post: Vec<Unpack>, assumed: bool) -> str fails { Bad } {
     if s.external {
+        if a.k(x) == .Name && g.find(a.s(x)) == 0 && (g.externals.get(a.s(x)) ?? 0) == 0 && intrinsic(a.s(x)).2 == 'r' { return "ptr ${intr_fun(a, mut g, x)?}, ptr null" }
         if a.k(x) != .Name || ty_of(a, mut g, x)?.ty.b != .Proc { fail bad(a, x, "argument '${s.name}' must be a procedure") }
         let i = g.find(a.s(x))
         let p = if i == 0 { g.externals.get(a.s(x)) ?? 0 } else { g.syms[i.to_u64()].ix }
@@ -1085,11 +1176,14 @@ fn arg(a: Ast, mut g: Gen, s: Sym, x: u32, ix: Vec<str>, mut post: Vec<Unpack>, 
         let (f, h) = callee(a, mut g, x, p)?
         return "ptr $f, ptr $h"
     }
-    let t = ty_of(a, mut g, x)?
-    if t.ty != s.ty {
-        let why = if t.ty.b == .Der && s.class { " (polymorphic arguments are not supported)" } else { "" }
-        fail bad(a, x, "type mismatch in argument '${s.name}': passed ${g.ty_name(t.ty)} to ${g.ty_name(s.ty)}$why")
+    if is_null(a, x) {
+        if s.ptr { return "ptr ${g.null_slot(s.rank)}" }
+        fail bad(a, x, "NULL() is only accepted for a POINTER argument")
     }
+    let t = ty_of(a, mut g, x)?
+    let scalar_class = s.class && s.rank == 0
+    if !fits(g, t.ty, s.ty, scalar_class && !s.alloc && !s.ptr) { fail bad(a, x, "type mismatch in argument '${s.name}': passed ${g.ty_name(t.ty)} to ${g.ty_name(s.ty)}") }
+    if s.class && s.out && !s.alloc && !s.ptr { for h in heirs(g, s.ty.d) { if g.types[h.to_u64()].init { fail bad(a, x, "CLASS argument '${s.name}' with INTENT(OUT) needs default initialization of extended types, which is not supported") } } }
     let dz = is_designator(a, mut g, x)?
     if s.out || s.inout {
         let i = root(a, g, x)
@@ -1100,7 +1194,8 @@ fn arg(a: Ast, mut g: Gen, s: Sym, x: u32, ix: Vec<str>, mut post: Vec<Unpack>, 
         if t.r != s.rank { fail bad(a, x, "rank mismatch in argument '${s.name}' (rank ${s.rank} and rank ${t.r})") }
         let d = des(a, mut g, x)?
         if (s.alloc && !d.alloc) || (s.ptr && !d.ptr) { fail bad(a, x, "actual argument for '${s.name}' must be ${if s.alloc { "ALLOCATABLE" } else { "a POINTER" }}") }
-        return if s.ty.b == .Chr && s.rank == 0 { "ptr ${d.slot}, i64 ${d.len}" } else { "ptr ${d.slot}" }
+        if s.class && s.rank == 0 && !d.cls { fail bad(a, x, "actual argument for '${s.name}' must be CLASS too") }
+        return if has_len(s) { "ptr ${d.slot}, i64 ${d.len}" } else { "ptr ${d.slot}" }
     }
     if s.rank == 0 {
         if t.r > 0 && ix.len() == 0 { fail bad(a, x, "rank mismatch in argument '${s.name}' (scalar and rank ${t.r})") }
@@ -1108,15 +1203,18 @@ fn arg(a: Ast, mut g: Gen, s: Sym, x: u32, ix: Vec<str>, mut post: Vec<Unpack>, 
             let i = root(a, g, x)
             if i == 0 || !g.syms[i.to_u64()].param {
                 let d = des(a, mut g, x)?
+                if s.class { return "ptr ${d.addr}, i64 ${if d.cls { d.len } else { "${t.ty.d}" }}" }
                 return if s.ty.b == .Chr { "ptr ${d.addr}, i64 ${d.len}" } else { "ptr ${d.addr}" }
             }
         }
         if ix.len() > 0 && t.r > 0 && g.f.arrs.get_cloned(x) is .Some(y) {
             let p = g.elem(y, ix)
+            if s.class { return "ptr $p, i64 ${t.ty.d}" }
             return if s.ty.b == .Chr { "ptr $p, i64 ${y.el}" } else { "ptr $p" }
         }
         let v = ev(a, mut g, x, ix)?
         if s.ty.b == .Chr { return "ptr ${v.v}, i64 ${v.len}" }
+        if s.class { return "ptr ${v.v}, i64 ${t.ty.d}" }
         if s.ty.b == .Der { return "ptr ${v.v}" }
         let q = g.slot(lt(s.ty))
         g.store(s.ty, q, "0", v)
@@ -1148,6 +1246,31 @@ fn arg(a: Ast, mut g: Gen, s: Sym, x: u32, ix: Vec<str>, mut post: Vec<Unpack>, 
     }
     "ptr $d"
 }
+fn is_null(a: Ast, x: u32) -> bool { a.k(x) == .Call && a.k(a.kid(x, 0)) == .Name && a.s(a.kid(x, 0)) == "null" }
+fn Gen.null_slot(mut g: Gen, rank: u32) -> str {
+    let n = if rank > 0 { 16 + 24 * rank } else { 16 }
+    let p = g.slot("[$n x i8]")
+    g.zero(p, "$n")
+    p
+}
+/// A procedure wrapping an intrinsic passed as an actual argument.
+fn intr_fun(a: Ast, mut g: Gen, x: u32) -> str fails { Bad } {
+    let f = a.s(x)
+    let nm = "@intr.$f"
+    if intrinsic(f).0 != 1 { fail bad(a, x, "intrinsic '$f' cannot be passed as an argument") }
+    if g.strs.contains(nm) { return nm }
+    g.strs.insert(nm.clone(), "")
+    let saved = std.mem.replace(mut g.f, Fn.new(0))
+    let t = Ty { b: .Real, k: if f.starts_with("d") { 8 } else { 4 } }
+    let v = g.load(t, "%a0", "0")
+    let r = intr_real(mut g, f, v)
+    let done = std.mem.replace(mut g.f, move saved)
+    g.out.push_str("define internal ${lt(t)} $nm(ptr %host, ptr %a0) {\nentry:\n")
+    g.out.push_bytes(done.body.view_of())
+    g.out.push_str("  ret ${lt(t)} $r\n}\n")
+    nm
+}
+
 fn definable(g: Gen, i: u32) -> bool { !g.syms[i.to_u64()].ro || g.syms[i.to_u64()].ptr }
 
 /// Whether a designator is known at compile time to be contiguous.

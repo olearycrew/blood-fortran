@@ -2,10 +2,22 @@
 namespace bfc
 
 /// Name, minimum and maximum argument count, and class: r REAL elemental, e other elemental, x not elemental.
-const INTRINSICS: str = "sqrt 1 1 r,exp 1 1 r,log 1 1 r,log10 1 1 r,sin 1 1 r,cos 1 1 r,tan 1 1 r,asin 1 1 r,acos 1 1 r,atan 1 2 r,atan2 2 2 r,sinh 1 1 r,cosh 1 1 r,tanh 1 1 r,asinh 1 1 r,acosh 1 1 r,atanh 1 1 r,gamma 1 1 r,log_gamma 1 1 r,erf 1 1 r,erfc 1 1 r,hypot 2 2 r,aint 1 2 r,anint 1 2 r,dsqrt 1 1 r,dexp 1 1 r,dlog 1 1 r,dsin 1 1 r,dcos 1 1 r,dabs 1 1 r,abs 1 1 e,sign 2 2 e,mod 2 2 e,modulo 2 2 e,dim 2 2 e,min 2 99 e,max 2 99 e,int 1 2 e,nint 1 2 e,floor 1 2 e,ceiling 1 2 e,real 1 2 e,dble 1 1 e,float 1 1 e,sngl 1 1 e,cmplx 1 3 e,aimag 1 1 e,conjg 1 1 e,logical 1 2 e,iand 2 2 e,ior 2 2 e,ieor 2 2 e,not 1 1 e,ishft 2 2 e,shiftl 2 2 e,shiftr 2 2 e,btest 2 2 e,ibset 2 2 e,ibclr 2 2 e,popcnt 1 1 e,leadz 1 1 e,trailz 1 1 e,ichar 1 2 e,iachar 1 2 e,char 1 2 e,achar 1 2 e,len_trim 1 2 e,index 2 4 e,scan 2 4 e,verify 2 4 e,adjustl 1 1 e,adjustr 1 1 e,merge 3 3 e,isnan 1 1 e,lge 2 2 e,lgt 2 2 e,lle 2 2 e,llt 2 2 e,kind 1 1 x,huge 1 1 x,tiny 1 1 x,epsilon 1 1 x,digits 1 1 x,precision 1 1 x,range 1 1 x,maxexponent 1 1 x,minexponent 1 1 x,bit_size 1 1 x,selected_int_kind 1 1 x,selected_real_kind 1 3 x,len 1 2 x,trim 1 1 x,repeat 2 2 x,new_line 1 1 x,size 1 3 x,shape 1 2 x,lbound 1 3 x,ubound 1 3 x,allocated 1 1 x,associated 1 2 x,present 1 1 x,sum 1 3 x,product 1 3 x,maxval 1 3 x,minval 1 3 x,any 1 2 x,all 1 2 x,count 1 3 x,maxloc 1 4 x,minloc 1 4 x,findloc 2 5 x,dot_product 2 2 x,norm2 1 1 x,matmul 2 2 x,transpose 1 1 x,reshape 2 4 x,spread 3 3 x,cshift 2 3 x,eoshift 2 4 x,unpack 3 3 x,pack 2 2 x,command_argument_count 0 0 x,null 0 1 x"
+const INTRINSICS: str = "sqrt 1 1 r,exp 1 1 r,log 1 1 r,log10 1 1 r,sin 1 1 r,cos 1 1 r,tan 1 1 r,asin 1 1 r,acos 1 1 r,atan 1 2 r,atan2 2 2 r,sinh 1 1 r,cosh 1 1 r,tanh 1 1 r,asinh 1 1 r,acosh 1 1 r,atanh 1 1 r,gamma 1 1 r,log_gamma 1 1 r,erf 1 1 r,erfc 1 1 r,hypot 2 2 r,aint 1 2 r,anint 1 2 r,dsqrt 1 1 r,dexp 1 1 r,dlog 1 1 r,dsin 1 1 r,dcos 1 1 r,dabs 1 1 r,abs 1 1 e,sign 2 2 e,mod 2 2 e,modulo 2 2 e,dim 2 2 e,min 2 99 e,max 2 99 e,int 1 2 e,nint 1 2 e,floor 1 2 e,ceiling 1 2 e,real 1 2 e,dble 1 1 e,float 1 1 e,sngl 1 1 e,cmplx 1 3 e,aimag 1 1 e,conjg 1 1 e,logical 1 2 e,iand 2 2 e,ior 2 2 e,ieor 2 2 e,not 1 1 e,ishft 2 2 e,shiftl 2 2 e,shiftr 2 2 e,btest 2 2 e,ibset 2 2 e,ibclr 2 2 e,popcnt 1 1 e,leadz 1 1 e,trailz 1 1 e,ichar 1 2 e,iachar 1 2 e,char 1 2 e,achar 1 2 e,len_trim 1 2 e,index 2 4 e,scan 2 4 e,verify 2 4 e,adjustl 1 1 e,adjustr 1 1 e,merge 3 3 e,isnan 1 1 e,lge 2 2 e,lgt 2 2 e,lle 2 2 e,llt 2 2 e,kind 1 1 x,huge 1 1 x,tiny 1 1 x,epsilon 1 1 x,digits 1 1 x,precision 1 1 x,range 1 1 x,maxexponent 1 1 x,minexponent 1 1 x,bit_size 1 1 x,selected_int_kind 1 1 x,selected_real_kind 1 3 x,len 1 2 x,trim 1 1 x,repeat 2 2 x,new_line 1 1 x,size 1 3 x,shape 1 2 x,lbound 1 3 x,ubound 1 3 x,allocated 1 1 x,associated 1 2 x,present 1 1 x,sum 1 3 x,product 1 3 x,maxval 1 3 x,minval 1 3 x,any 1 2 x,all 1 2 x,count 1 3 x,maxloc 1 4 x,minloc 1 4 x,findloc 2 5 x,dot_product 2 2 x,norm2 1 1 x,matmul 2 2 x,transpose 1 1 x,reshape 2 4 x,spread 3 3 x,cshift 2 3 x,eoshift 2 4 x,unpack 3 3 x,transfer 2 3 x,dcmplx 1 2 e,dprod 2 2 e,ibits 3 3 e,ishftc 2 2 e,exponent 1 1 e,fraction 1 1 e,scale 2 2 e,set_exponent 2 2 e,spacing 1 1 e,rrspacing 1 1 e,nearest 2 2 e,pack 2 3 x,command_argument_count 0 0 x,null 0 1 x"
+
+/// Old type-specific names and the generic ones they stand for.
+const SPECIFIC: str = "iabs abs,cabs abs,alog log,alog10 log10,dlog10 log10,amod mod,dmod mod,isign sign,dsign sign,idim dim,ddim dim,ifix int,idint int,idnint nint,dfloat dble,dtan tan,dasin asin,dacos acos,datan atan,datan2 atan2,dsinh sinh,dcosh cosh,dtanh tanh,csqrt sqrt,cexp exp,clog log,csin sin,ccos cos,dint aint,dnint anint,amax1 max,amin1 min,dmax1 max,dmin1 min,max0 max,min0 min,dconjg conjg,dimag aimag"
+fn canon(s: str) -> str {
+    for row in SPECIFIC.split(",") {
+        if row.starts_with(s) && row.len() > s.len() && row.byte(s.len()) == ' ' { return row[s.len() + 1..].clone() }
+    }
+    s.clone()
+}
+/// The intrinsic a call names.
+fn iname(a: Ast, e: u32) -> str { canon(a.s(a.kid(e, 0))) }
 
 /// (min, max, class) of an intrinsic; class 0 when `s` is not one.
-fn intrinsic(s: str) -> (u64, u64, u8) {
+fn intrinsic(s0: str) -> (u64, u64, u8) {
+    let s = canon(s0)
     for row in INTRINSICS.split(",") {
         if !row.starts_with(s) || row.len() <= s.len() || row.byte(s.len()) != ' ' { continue }
         let f = row.split(" ")
@@ -32,7 +44,7 @@ fn mask_arg(a: Ast, mut g: Gen, e: u32, i: u64) -> u32 fails { Bad } {
 }
 
 fn intr_type(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
-    let f = a.s(a.kid(e, 0))
+    let f = iname(a, e)
     let (lo, hi, cls) = intrinsic(f)
     let n = a.n[e.to_u64()].kids.len() - 1
     if n < lo || n > hi { fail bad(a, e, "wrong number of arguments ($n) for intrinsic '$f'") }
@@ -62,6 +74,9 @@ fn intr_type(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
             "real" => Ty { b: .Real, k: kind_arg(a, mut g, e, 1, if t.ty.b == .Cpx { t.ty.k } else { 4 })? }
             "float" | "sngl" => Ty { b: .Real, k: 4 }
             "dble" => Ty { b: .Real, k: 8 }
+            "dcmplx" => Ty { b: .Cpx, k: 8 }
+            "dprod" => Ty { b: .Real, k: 8 }
+            "exponent" => INT4
             "cmplx" => Ty { b: .Cpx, k: kind_arg(a, mut g, e, 2, 4)? }
             "aimag" => real_of(t.ty)
             "logical" => LOG4
@@ -84,10 +99,10 @@ fn intr_type(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
             }
             _ => t.ty
         }
-        let num = match f { "abs" | "mod" | "modulo" | "sign" | "dim" | "nint" | "floor" | "ceiling" | "int" | "real" | "dble" | "float" | "sngl" | "cmplx" => true, _ => false }
-        let int = match f { "iand" | "ior" | "ieor" | "not" | "ishft" | "shiftl" | "shiftr" | "btest" | "ibset" | "ibclr" | "popcnt" | "leadz" | "trailz" | "char" | "achar" => true, _ => false }
+        let num = match f { "abs" | "mod" | "modulo" | "sign" | "dim" | "nint" | "floor" | "ceiling" | "int" | "real" | "dble" | "float" | "sngl" | "cmplx" | "dcmplx" => true, _ => false }
+        let int = match f { "iand" | "ior" | "ieor" | "not" | "ishft" | "shiftl" | "shiftr" | "btest" | "ibset" | "ibclr" | "ibits" | "ishftc" | "popcnt" | "leadz" | "trailz" | "char" | "achar" => true, _ => false }
         let chr = match f { "ichar" | "iachar" | "len_trim" | "index" | "scan" | "verify" | "adjustl" | "adjustr" => true, _ => false }
-        let real = f == "nint" || f == "floor" || f == "ceiling"
+        let real = match f { "nint" | "floor" | "ceiling" | "dprod" | "exponent" | "fraction" | "scale" | "set_exponent" | "spacing" | "rrspacing" | "nearest" => true, _ => false }
         if (num && !is_num(t.ty)) || (int && t.ty.b != .Int) || (chr && t.ty.b != .Chr) || (real && t.ty.b != .Real) || ((f == "min" || f == "max") && t.ty.b != .Int && t.ty.b != .Real) {
             fail bad(a, x, "invalid argument type ${g.ty_name(t.ty)} for intrinsic '$f'")
         }
@@ -129,6 +144,10 @@ fn intr_type(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
         "reshape" => TR { ty: t.ty, r: shape_rank(a, mut g, iarg(a, e, 1, "shape"))? }
         "spread" => TR { ty: t.ty, r: t.r + 1 }
         "pack" => TR { ty: t.ty, r: 1 }
+        "transfer" => {
+            let m = ty_of(a, mut g, a.kid(e, 2))?
+            TR { ty: m.ty, r: if m.r > 0 || a.kid(e, 3) != 0 { 1 } else { 0 } }
+        }
         "unpack" => TR { ty: t.ty, r: ty_of(a, mut g, a.kid(e, 2))?.r }
         "cshift" | "eoshift" => t
         "trim" | "repeat" | "new_line" => {
@@ -166,7 +185,7 @@ fn shape_rank(a: Ast, mut g: Gen, x: u32) -> u32 fails { Bad } {
 // ---------------------------------------------------------------- scalar and elemental
 
 fn intr(a: Ast, mut g: Gen, e: u32, ix: Vec<str>) -> Val fails { Bad } {
-    let f = a.s(a.kid(e, 0))
+    let f = iname(a, e)
     let t = ty_of(a, mut g, e)?.ty
     if cint(a, mut g, e)? is .Some(n) { return Val { ty: t, v: "$n" } }
     if !is_elemental(f) { return inquiry(a, mut g, e, f, t)? }
@@ -182,15 +201,13 @@ fn intr(a: Ast, mut g: Gen, e: u32, ix: Vec<str>) -> Val fails { Bad } {
     let bits = "${t.k * 8}"
     let w = match f {
         "sqrt" | "dsqrt" | "exp" | "dexp" | "log" | "dlog" | "sin" | "dsin" | "cos" | "dcos" => {
-            let q = if f.starts_with("d") { f[1..].clone() } else { f.clone() }
             if t.b == .Cpx {
-                let r = Val { ty: x.ty, v: g.cmath("c$q", [x]) }
+                let r = Val { ty: x.ty, v: g.cmath("c$f", [x]) }
                 convert(a, mut g, r, t, e)?.v
-            } else { g.math(if q == "sqrt" { "llvm.sqrt" } else { q }, x).v }
+            } else { intr_real(mut g, f, x) }
         }
-        "log10" | "tan" | "asin" | "acos" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "erf" | "erfc" => g.math(f, x).v
-        "gamma" => g.math("tgamma", x).v
-        "log_gamma" => g.math("lgamma", x).v
+        "log10" | "tan" | "asin" | "acos" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "erf" | "erfc" | "gamma" | "log_gamma"
+            | "aint" | "anint" => intr_real(mut g, f, x)
         "atan" | "atan2" | "hypot" => {
             if v.len() == 1 { g.math(f, x).v } else {
                 let n = if f == "atan" { "atan2" } else { f }
@@ -200,8 +217,6 @@ fn intr(a: Ast, mut g: Gen, e: u32, ix: Vec<str>) -> Val fails { Bad } {
                 g.op("call $l @$n($l ${x.v}, $l ${y.v})")
             }
         }
-        "aint" => g.math("llvm.trunc", x).v
-        "anint" => g.math("llvm.round", x).v
         "abs" | "dabs" => match x.ty.b {
             .Int => {
                 g.need("declare $l @llvm.abs.$l($l, i1)")
@@ -243,7 +258,7 @@ fn intr(a: Ast, mut g: Gen, e: u32, ix: Vec<str>) -> Val fails { Bad } {
             let r = g.math("llvm.ceil", x)
             return convert(a, mut g, r, t, e)?
         }
-        "cmplx" => {
+        "cmplx" | "dcmplx" => {
             if x.ty.b == .Cpx { return convert(a, mut g, x, t, e)? }
             let k = real_of(t)
             let re = convert(a, mut g, x, k, e)?.v
@@ -261,6 +276,30 @@ fn intr(a: Ast, mut g: Gen, e: u32, ix: Vec<str>) -> Val fails { Bad } {
         "iand" | "ior" | "ieor" => {
             let q = convert(a, mut g, v[1], t, e)?.v
             g.op("${match f { "iand" => "and", "ior" => "or", _ => "xor" }} $l ${x.v}, $q")
+        }
+        "dprod" => {
+            let p = convert(a, mut g, x, t, e)?.v
+            let q = convert(a, mut g, v[1], t, e)?.v
+            g.op("fmul double $p, $q")
+        }
+        "ibits" => {
+            // The field starts at bit v1 and is v2 bits long.
+            let wide = if t.k == 8 { x.v.clone() } else { g.op("zext $l ${x.v} to i64") }
+            let n = g.sub("0", g.i64_of(v[1]))
+            let r = g.op("call i64 @shift(i64 $wide, i64 $n)")
+            let m = g.op("call i64 @shift(i64 -1, i64 ${g.i64_of(v[2])})")
+            let k = g.op("xor i64 $m, -1")
+            let u = g.op("and i64 $r, $k")
+            if t.k == 8 { u } else { g.op("trunc i64 $u to $l") }
+        }
+        "ishftc" => {
+            let n = convert(a, mut g, v[1], t, e)?.v
+            g.need("declare $l @llvm.fshl.$l($l, $l, $l)")
+            g.op("call $l @llvm.fshl.$l($l ${x.v}, $l ${x.v}, $l $n)")
+        }
+        "exponent" | "fraction" | "scale" | "set_exponent" | "spacing" | "rrspacing" | "nearest" => {
+            let y = if v.len() > 1 && f != "nearest" { convert(a, mut g, v[1], INT4, e)?.v } else if v.len() > 1 { convert(a, mut g, v[1], x.ty, e)?.v } else { "" }
+            g.model(f, x.ty, x.v, y)
         }
         "not" => g.op("xor $l ${x.v}, -1")
         "ishft" | "shiftl" | "shiftr" => {
@@ -330,6 +369,52 @@ fn intr(a: Ast, mut g: Gen, e: u32, ix: Vec<str>) -> Val fails { Bad } {
     }
     let _ = bits
     Val { ty: t, v: w }
+}
+
+/// A one-argument REAL intrinsic.
+fn intr_real(mut g: Gen, f0: str, x: Val) -> str {
+    let f = canon(f0)
+    let q = match f {
+        "sqrt" | "dsqrt" => "llvm.sqrt", "abs" | "dabs" => "llvm.fabs", "aint" => "llvm.trunc", "anint" => "llvm.round",
+        "gamma" => "tgamma", "log_gamma" => "lgamma",
+        "dexp" | "dlog" | "dsin" | "dcos" => f[1..].clone(),
+        _ => f.clone()
+    }
+    g.math(q, x).v
+}
+
+/// Intrinsics that take a REAL apart into fraction and exponent.
+fn Gen.model(mut g: Gen, f: str, t: Ty, x: str, y: str) -> str {
+    let l = lt(t)
+    let sf = if t.k == 4 { "f" } else { "" }
+    let zero = real_lit(0.0, t.k)
+    if f == "scale" {
+        g.need("declare $l @ldexp$sf($l, i32)")
+        return g.op("call $l @ldexp$sf($l $x, i32 $y)")
+    }
+    if f == "nearest" {
+        g.need("declare $l @nextafter$sf($l, $l)")
+        let c = g.op("fcmp ogt $l $y, $zero")
+        let to = g.op("select i1 $c, $l 0x7FF0000000000000, $l 0xFFF0000000000000")
+        return g.op("call $l @nextafter$sf($l $x, $l $to)")
+    }
+    g.need("declare i32 @ilogb$sf($l)")
+    let n = g.op("call i32 @ilogb$sf($l $x)")
+    let m = g.op("add i32 $n, 1")
+    let z = g.op("fcmp oeq $l $x, $zero")
+    if f == "exponent" { return g.op("select i1 $z, i32 0, i32 $m") }
+    let digits: i64 = if t.k == 4 { 24 } else { 53 }
+    if f == "spacing" {
+        let k = g.op("sub i32 $m, $digits")
+        let s = g.model("scale", t, real_lit(1.0, t.k), k)
+        let tiny = real_lit(if t.k == 4 { 1.1754943508222875e-38 } else { 2.2250738585072014e-308 }, t.k)
+        let w = g.minmax(true, t, s, tiny)
+        return g.op("select i1 $z, $l $tiny, $l $w")
+    }
+    let k = g.op("sub i32 ${if f == "set_exponent" { y.clone() } else if f == "rrspacing" { "$digits" } else { "0" }}, $m")
+    let r = g.model("scale", t, x, k)
+    if f == "rrspacing" { r = g.math("llvm.fabs", Val { ty: t, v: r }).v }
+    g.op("select i1 $z, $l $zero, $l $r")
 }
 
 /// MIN or MAX of two values; a NaN operand is ignored, as gfortran does.
@@ -622,6 +707,17 @@ fn inquiry(a: Ast, mut g: Gen, e: u32, f: str, t: Ty) -> Val fails { Bad } {
             if g.scopes[g.syms[i.to_u64()].scope.to_u64()].proc != g.f.proc { fail bad(a, x, "'present' on a host procedure's argument is not supported") }
             Val { ty: LOG4, v: g.op("icmp ne ptr %a${arg_index(g, i)}, null") }
         }
+        "transfer" => {
+            let (p, n) = raw_bytes(a, mut g, x)?
+            let el = "${size_of(g, t)}"
+            if t.b == .Chr { el = ev(a, mut g, a.kid(e, 2), [])?.len }
+            let q = g.temp(el)
+            g.zero(q, el)
+            g.need("declare i64 @llvm.smin.i64(i64, i64)")
+            let m = g.op("call i64 @llvm.smin.i64(i64 $n, i64 $el)")
+            g.memcpy(q, p, m)
+            g.load(t, q, el)
+        }
         "command_argument_count" => Val { ty: INT4, v: g.op("call i32 @frt_argc($ST)") }
         "null" => fail bad(a, e, "NULL() is only valid in pointer assignment or initialization")
         _ => fail bad(a, e, "intrinsic '$f' cannot be used here")
@@ -650,7 +746,7 @@ fn same_extent(a: Ast, mut g: Gen, e: u32, p: str, q: str, msg: str) fails { Bad
 // ---------------------------------------------------------------- array-valued
 
 fn intr_arr(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
-    let f = a.s(a.kid(e, 0))
+    let f = iname(a, e)
     let t = ty_of(a, mut g, e)?
     let x = iarg(a, e, 0, match f { "reshape" | "spread" => "source", _ => "array" })
     match f {
@@ -828,8 +924,10 @@ fn intr_arr(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
             g.ln("store i64 0, ptr $k")
             let mr = ty_of(a, mut g, mask)?
             if mr.ty.b != .Log { fail bad(a, mask, "MASK must be LOGICAL") }
-            // Room for every element; the count is known only afterwards.
-            let z = new_arr(mut g, t.ty, y.el, [product(mut g, y)])
+            // Room for every element; the count is known only afterwards. VECTOR gives the size and the rest.
+            let vec = iarg(a, e, 2, "vector")
+            if vec != 0 && ty_of(a, mut g, vec)? != t { fail bad(a, vec, "VECTOR must match the type of ARRAY and have rank 1") }
+            let z = if vec != 0 { materialize(a, mut g, vec)? } else { new_arr(mut g, t.ty, y.el, [product(mut g, y)]) }
             let ix = g.open_loops(y.ext)
             let m = ev(a, mut g, mask, if mr.r > 0 { ix } else { [] })?
             let yes = g.lab("my")
@@ -843,7 +941,7 @@ fn intr_arr(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
             g.ln("store i64 $n, ptr $k")
             g.place(no)
             g.close_loops(y.ext.len())
-            z.ext = [g.op("load i64, ptr $k")]
+            if vec == 0 { z.ext = [g.op("load i64, ptr $k")] }
             z
         }
         "unpack" => {
@@ -875,9 +973,44 @@ fn intr_arr(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
             g.close_loops(ext.len())
             z
         }
+        "transfer" => {
+            let (p, n) = raw_bytes(a, mut g, x)?
+            let el = "${size_of(g, t.ty)}"
+            if t.ty.b == .Chr { el = if ty_of(a, mut g, a.kid(e, 2))?.r > 0 { arr(a, mut g, a.kid(e, 2))?.el } else { ev(a, mut g, a.kid(e, 2), [])?.len } }
+            let sz = a.kid(e, 3)
+            let cnt = ""
+            if sz != 0 { cnt = g.pos0(int_arg(a, mut g, sz)?) } else {
+                let up = g.add(n, g.sub(el, "1"))
+                cnt = if lit(up) is .Some(u) && lit(el) is .Some(v) && v > 0 { "${u / v}" } else { g.op("sdiv i64 $up, $el") }
+            }
+            let z = new_arr(mut g, t.ty, el, [cnt.clone()])
+            let all = g.mul(cnt, el)
+            g.zero(z.base, all)
+            g.need("declare i64 @llvm.smin.i64(i64, i64)")
+            let m = g.op("call i64 @llvm.smin.i64(i64 $n, i64 $all)")
+            g.memcpy(z.base, p, m)
+            z
+        }
         "matmul" => matmul(a, mut g, e, t.ty)?
         _ => fail bad(a, e, "intrinsic '$f' cannot return an array here")
     }
+}
+/// The bytes of any value: address and size.
+fn raw_bytes(a: Ast, mut g: Gen, x: u32) -> (str, str) fails { Bad } {
+    // The bytes are read back as another type.
+    g.pun = true
+    let t = ty_of(a, mut g, x)?
+    if t.r > 0 {
+        let y = materialize(a, mut g, x)?
+        return (y.base.clone(), g.mul(product(mut g, y), y.el))
+    }
+    let v = ev(a, mut g, x, [])?
+    if t.ty.b == .Chr { return (v.v, v.len) }
+    let n = "${size_of(g, t.ty)}"
+    if t.ty.b == .Der { return (v.v, n) }
+    let p = g.temp(n)
+    g.store(t.ty, p, "0", v)
+    (p, n)
 }
 fn int_vec(a: Ast, mut g: Gen, e: u32, vs: Vec<str>) -> Arr fails { Bad } {
     let y = new_arr(mut g, INT4, "4", ["${vs.len()}"])

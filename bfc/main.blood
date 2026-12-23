@@ -8,7 +8,7 @@ const BUILTIN: str = "module iso_fortran_env\ninteger, parameter :: int8=1, int1
 
 const PRELUDE: str = """
 target triple = "x86_64-unknown-linux-gnu"
-@st = internal global [200 x i64] zeroinitializer, align 16
+@st = internal global [300 x i64] zeroinitializer, align 16
 @nodesc = internal global [512 x i8] zeroinitializer, align 16
 @stdin = external global ptr
 @stdout = external global ptr
@@ -46,7 +46,9 @@ declare void @frt_rreal(ptr, i64, ptr, i32)
 declare void @frt_rlog(ptr, i64, ptr, i32)
 declare void @frt_rstr(ptr, i64, ptr, i64)
 declare i64 @frt_open(ptr, i64, i64, i64, ptr, i64, i32, i32, i32, i32)
-declare void @frt_close(ptr, i64, i64)
+declare void @frt_close(ptr, i64, i64, i32)
+declare i32 @frt_inquire(ptr, i64, i64, ptr, i64)
+declare void @frt_date(ptr, i64, ptr, ptr)
 declare void @frt_rewind(ptr, i64, i64)
 declare i32 @frt_iostat(ptr, i64)
 declare double @frt_cpu()
@@ -201,11 +203,13 @@ const META: str = """
 pub fn compile(srcs: Vec<Vec<u8>>, checks: bool) -> std.bytes.Bytes fails { Bad } {
     let nodes: Vec<Node> = [Node { k: .Nil, s: "", kids: [], pos: 0 }]
     let units: Vec<u32> = []
+    let ops: Set<str> = Set.new()
     for i in 0..srcs.len() + 1 {
         let toks = if i == 0 { lex(std.bytes.of_str(BUILTIN), 0)? } else { lex(srcs[i - 1], i)? }
-        let p = P { toks, i: 0, n: std.mem.take(mut nodes) }
+        let p = P { toks, i: 0, n: std.mem.take(mut nodes), ops: std.mem.take(mut ops) }
         for u in p.file()? { units.push(u) }
         nodes = std.mem.take(mut p.n)
+        ops = std.mem.take(mut p.ops)
     }
     let a = Ast { n: move nodes }
     let g = Gen.new(a.n.len(), checks)
@@ -225,13 +229,15 @@ pub fn compile(srcs: Vec<Vec<u8>>, checks: bool) -> std.bytes.Bytes fails { Bad 
         o.push_str(d)
         o.push_byte('\n')
     }
+    for b in g.blocks { if b.size > 0 { o.push_str("${b.name} = internal global [${b.size} x i8] zeroinitializer, align 16\n") } }
     o.push_bytes(g.glob.view_of())
     o.push_bytes(g.out.view_of())
     o.push_str("define i32 @main(i32 %c, ptr %v) {\n  %o = load ptr, ptr @stdout\n  %i = load ptr, ptr @stdin\n  %e = load ptr, ptr @stderr\n")
     o.push_str("  call void @frt_init($ST, ptr %o, ptr %i, ptr %e, i32 %c, ptr %v)\n")
     for i in 1..=g.ninit { o.push_str("  call void @init.$i()\n") }
     o.push_str("  call void $main(ptr null)\n  call void @frt_finish($ST)\n  ret i32 0\n}\n")
-    o.push_str(META)
+    // With punned storage every access gets the same type, which promises the optimizer nothing.
+    o.push_str(if g.pun { META.replace("{!3, !3", "{!1, !1").replace("{!5, !5", "{!1, !1").replace("{!7, !7", "{!1, !1").replace("{!9, !9", "{!1, !1") } else { META })
     o
 }
 

@@ -41,7 +41,7 @@ fn set_attr(a: Ast, mut s: Sym, at: u32) fails { Bad } {
         "dimension" => {
             s.dims = a.kid(at, 0)
         }
-        "abstract" | "extends" | "nopass" | "pass" => fail bad(a, at, "attribute '${a.s(at)}' is not valid here")
+        "abstract" | "extends" | "nopass" | "deferred" => fail bad(a, at, "attribute '${a.s(at)}' is not valid here")
         _ => ()
     }
 }
@@ -104,6 +104,17 @@ fn declare(a: Ast, mut g: Gen, d: u32) fails { Bad } {
         .Use => use_module(a, mut g, d)?
         .TypeDef => type_def(a, mut g, d)?
         .Data => g.scopes[g.sc.to_u64()].data.push(d)
+        .Common => {
+            for l in a.rest(d, 0) {
+                for x in a.rest(l, 0) {
+                    let s = Sym { name: a.s(x), kind: .Var, pos: 0 }
+                    entity(a, mut g, mut s, x)?
+                    let _ = enter(a, mut g, move s)?
+                }
+            }
+            g.scopes[g.sc.to_u64()].shared.push(d)
+        }
+        .Equiv => g.scopes[g.sc.to_u64()].shared.push(d)
         .Decl => {
             let sp = a.kid(d, 0)
             let base = Sym { name: "", kind: .Var }
@@ -116,8 +127,12 @@ fn declare(a: Ast, mut g: Gen, d: u32) fails { Bad } {
                 base.ty = spec_type(a, mut g, sp)?
                 base.class = a.s(sp) == "class"
                 if a.s(sp) == "character" { set_len(a, mut base, a.kid(sp, 1)) }
+                if base.ty.b == .Der && !base.class && g.types[base.ty.d.to_u64()].abstract_ { fail bad(a, sp, "an abstract type needs CLASS, not TYPE") }
             }
-            for at in a.rest(a.kid(d, 1), 0) { set_attr(a, mut base, at)? }
+            for at in a.rest(a.kid(d, 1), 0) {
+                if a.s(at) == "intrinsic" { return }
+                set_attr(a, mut base, at)?
+            }
             for x in a.rest(d, 2) {
                 let s = base.clone()
                 s.name = a.s(x)
@@ -131,10 +146,11 @@ fn declare(a: Ast, mut g: Gen, d: u32) fails { Bad } {
         .AttrStmt => {
             let at = a.kid(d, 0)
             let names = a.rest(d, 1)
-            if names.len() == 0 && a.s(at) != "save" { return }
+            if names.len() == 0 && a.s(at) == "save" { g.scopes[g.sc.to_u64()].save_all = true }
             for x in names {
                 let s = Sym { name: a.s(x), kind: .Var, pos: 0 }
-                if a.s(at) == "private" || a.s(at) == "public" { continue }
+                if a.s(at) == "intrinsic" && !is_intrinsic(s.name) { fail bad(a, x, "'${s.name}' is not a supported intrinsic") }
+                if a.s(at) == "private" || a.s(at) == "intrinsic" || a.s(at) == "public" { continue }
                 set_attr(a, mut s, at)?
                 entity(a, mut g, mut s, x)?
                 let i = enter(a, mut g, move s)?
@@ -202,17 +218,18 @@ fn interface(a: Ast, mut g: Gen, d: u32) fails { Bad } {
             g.sc = save
         }
     }
-    let nm = a.s(d)
-    if nm == "" { return }
+    if a.s(d) != "" { add_generic(mut g, a.s(d), list, a.pos(d)) }
+}
+fn add_generic(mut g: Gen, nm: str, list: Vec<u32>, pos: u64) {
     let old = g.find(nm)
     if old != 0 && g.syms[old.to_u64()].kind == .Generic {
         for i in list { g.generics[g.syms[old.to_u64()].ix.to_u64()].push(i) }
         return
     }
-    g.generics.push(move list)
+    g.generics.push(list.clone())
     let ix = (g.generics.len() - 1).to_u32()
     // A generic may share its name with a derived type or a specific; the generic is found first.
-    let _ = g.define(g.sc, Sym { name: nm, kind: .Generic, ix, pos: a.pos(d) })
+    let _ = g.define(g.sc, Sym { name: nm.clone(), kind: .Generic, ix, pos })
 }
 
 fn const_bound(a: Ast, mut g: Gen, e: u32) -> i64 fails { Bad } { if e == 0 { 1 } else { g.int_const(a, e)? } }
@@ -224,7 +241,10 @@ fn align_up(n: u64, al: u64) -> u64 { (n + al - 1) / al * al }
 
 fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
     let nm = a.s(d)
-    let dt = DT { name: nm.clone(), scope: g.sc }
+    let me = g.local(g.sc, nm)
+    if me == 0 || g.syms[me.to_u64()].pos != a.pos(d) || g.types[g.syms[me.to_u64()].ix.to_u64()].done { fail bad(a, d, "symbol '$nm' is already declared") }
+    let ix = g.syms[me.to_u64()].ix.to_u64()
+    let dt = DT { name: nm.clone(), scope: g.sc, done: true }
     let hide = false
     for at in a.rest(a.kid(d, 0), 0) {
         if a.s(at) == "extends" {
@@ -232,6 +252,7 @@ fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
             if i == 0 || g.syms[i.to_u64()].kind != .Type { fail bad(a, at, "parent type '${a.s(a.kid(at, 0))}' has not been declared") }
             let p = g.syms[i.to_u64()].ix
             let par = g.types[p.to_u64()].clone()
+            if !par.done { fail bad(a, at, "parent type '${par.name}' must be defined first") }
             dt.parent = p
             dt.fields = par.fields.clone()
             dt.size = par.size
@@ -239,19 +260,20 @@ fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
             dt.owns = par.owns
             dt.fields.push(Field { name: par.name.clone(), ty: Ty { b: .Der, k: 0, d: p }, rank: 0, off: 0, size: par.size, lb: [], ext: [], alloc: false, ptr: false, len: 0, init: 0 })
         }
-        if a.s(at) == "abstract" { fail bad(a, at, "abstract types are not supported") }
+        if a.s(at) == "abstract" { dt.abstract_ = true }
         if a.s(at) == "private" { hide = true }
     }
-    g.types.push(dt.clone())
-    let ix = g.types.len() - 1
-    let _ = enter(a, mut g, Sym { name: nm, kind: .Type, ix: ix.to_u32(), pos: a.pos(d), hidden: hide })?
+    g.types[ix] = dt.clone()
+    if hide { g.syms[me.to_u64()].hidden = true }
     for c in a.rest(a.kid(d, 1), 0) {
         let sp = a.kid(c, 0)
         let base = Sym { name: "", kind: .Var }
         for at in a.rest(a.kid(c, 1), 0) { set_attr(a, mut base, at)? }
         let ty = spec_type(a, mut g, sp)?
         if a.s(sp) == "character" { set_len(a, mut base, a.kid(sp, 1)) }
-        if ty.b == .Der && ty.d.to_u64() == ix && !base.ptr && !base.alloc { fail bad(a, c, "component of the type being defined must be a POINTER or ALLOCATABLE") }
+        if ty.b == .Der && (ty.d.to_u64() == ix || !g.types[ty.d.to_u64()].done) && !base.ptr && !base.alloc { fail bad(a, c, "component of a type not yet defined must be a POINTER or ALLOCATABLE") }
+        base.class = a.s(sp) == "class"
+        if base.class && !base.ptr && !base.alloc { fail bad(a, c, "CLASS component must be a POINTER or ALLOCATABLE") }
         for x in a.rest(c, 2) {
             let s = base.clone()
             s.name = a.s(x)
@@ -263,7 +285,7 @@ fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
                 .Colon => -1
                 .Star => fail bad(a, x, "component length must be constant or deferred")
             }
-            let f = Field { name: s.name.clone(), ty, rank: s.rank, off: 0, size: 0, lb: [], ext: [], alloc: s.alloc, ptr: s.ptr, len, init: s.init }
+            let f = Field { name: s.name.clone(), ty, rank: s.rank, off: 0, size: 0, lb: [], ext: [], alloc: s.alloc, ptr: s.ptr, len, init: s.init, class: s.class }
             let al: u64 = 8
             if s.alloc || s.ptr {
                 f.size = if s.rank > 0 { 16 + 24 * s.rank.to_u64() } else { 16 }
@@ -299,7 +321,21 @@ fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
     }
     dt.size = align_up(dt.size, 8)
     for b in a.rest(a.kid(d, 2), 0) {
-        dt.binds.push(Bound { name: a.s(b), target: a.s(a.kid(b, 0)), nopass: a.s(a.kid(b, 1)) == "nopass", pos: a.pos(b) })
+        let how = a.s(a.kid(b, 1))
+        if how == "deferred" && !dt.abstract_ { fail bad(a, b, "DEFERRED bindings are only allowed in an ABSTRACT type") }
+        let q = Bound { name: a.s(b), target: if a.kid(b, 0) != 0 { a.s(a.kid(b, 0)) } else { "" }, how, pos: a.pos(b) }
+        for x in a.rest(b, 2) { q.targets.push(a.s(x)) }
+        dt.binds.push(q.clone())
+        if !q.name.contains("(") { continue }
+        // A generic operator works like an interface block naming the bound procedures.
+        let list: Vec<u32> = []
+        for w in q.targets {
+            let y: u32 = 0
+            for z in dt.binds { if z.name == w { y = g.local(g.sc, z.target) } }
+            if y == 0 || g.syms[y.to_u64()].kind != .Proc { fail bad(a, b, "'$w' is not a binding of this type") }
+            list.push(y)
+        }
+        add_generic(mut g, q.name, list, a.pos(b))
     }
     g.types[ix] = move dt
 }
@@ -324,6 +360,7 @@ fn declare_proc(a: Ast, mut g: Gen, p: u32, up: u32) fails { Bad } {
     g.procs[p.to_u64()].scope = sc
     g.sc = sc
     let subs = contained(a, mut g, node, p, "${g.procs[p.to_u64()].name}.")?
+    name_types(a, mut g, node)
     let args = a.rest(a.kid(node, 0), 0)
     for x in args { if g.local(sc, a.s(x)) == 0 { let _ = g.define(sc, Sym { name: a.s(x), kind: .Var }) } }
     let res = a.kid(node, 1)
@@ -377,6 +414,14 @@ fn declare_proc(a: Ast, mut g: Gen, p: u32, up: u32) fails { Bad } {
     }
     g.sc = sc
 }
+/// Names every derived type first, so pointer components can refer to later ones.
+fn name_types(a: Ast, mut g: Gen, node: u32) {
+    for d in a.rest(a.kid(node, 3), 0) {
+        if a.k(d) != .TypeDef || g.local(g.sc, a.s(d)) != 0 { continue }
+        g.types.push(DT { name: a.s(d), scope: g.sc })
+        let _ = g.define(g.sc, Sym { name: a.s(d), kind: .Type, ix: (g.types.len() - 1).to_u32(), pos: a.pos(d) })
+    }
+}
 fn implicit_type(a: Ast, g: Gen, e: u32, name: str) -> Ty fails { Bad } {
     if g.scopes[g.sc.to_u64()].strict { fail bad(a, e, "symbol '$name' has no declared type (IMPLICIT NONE is in effect)") }
     let c = name.byte(0)
@@ -420,6 +465,7 @@ fn declare_units(a: Ast, mut g: Gen, units: Vec<u32>) -> Vec<u32> fails { Bad } 
         g.scopes[sc.to_u64()].module = true
         g.sc = sc
         let subs = contained(a, mut g, u, 0, "$nm.")?
+        name_types(a, mut g, u)
         for d in a.rest(a.kid(u, 3), 0) { declare(a, mut g, d)? }
         for i in g.scopes[sc.to_u64()].order.clone() {
             let s = g.syms[i.to_u64()].clone()
@@ -431,6 +477,9 @@ fn declare_units(a: Ast, mut g: Gen, units: Vec<u32>) -> Vec<u32> fails { Bad } 
             tops.push(q)
         }
         visibility(a, mut g, u, sc)?
+        g.sc = sc
+        layout(a, mut g, sc)?
+        for d in g.scopes[sc.to_u64()].data.clone() { gen_data(a, mut g, d)? }
         g.modules.insert(nm, sc)
     }
     for p in tops.clone() {
@@ -706,7 +755,9 @@ fn make_live(a: Ast, mut g: Gen, i: u32) fails { Bad } {
     let in_mod = g.scopes[s.scope.to_u64()].module
     let fixed = !s.alloc && !s.ptr
     let r = Stor {}
-    let glob = in_mod || s.save || s.param || (s.init != 0 && !s.dummy)
+    if g.scopes[s.scope.to_u64()].save_all && !s.dummy && !s.result && !s.external { s.save = true }
+    let glob = in_mod || s.save || s.param || s.blk != 0 || (s.init != 0 && !s.dummy)
+    if s.class && fixed && !s.dummy && s.kind == .Var { fail Bad { pos: s.pos, msg: "CLASS variable '${s.name}' must be a dummy argument, ALLOCATABLE or a POINTER" } }
     let cn: Option<i64> = .None
     if s.rank > 0 && fixed && !s.dummy && !s.result { cn = const_size(a, mut g, i)? }
     if is_main && cn is .Some(_) && (s.ty.b != .Chr || s.lenk != .Expr || cint(a, mut g, s.lenx)? is .Some(_)) { glob = true }
@@ -714,6 +765,10 @@ fn make_live(a: Ast, mut g: Gen, i: u32) fails { Bad } {
         let saved = g.enter_init()
         g.nglob += 1
         let nm = "@v${g.nglob}.${s.name}"
+        if s.blk != 0 {
+            let b = g.blocks[(s.blk - 1).to_u64()].name.clone()
+            nm = if s.off == 0 { b } else { "getelementptr (i8, ptr $b, i64 ${s.off})" }
+        }
         r.addr = nm.clone()
         let size = ""
         r.len = char_len(a, mut g, s)?
@@ -730,7 +785,7 @@ fn make_live(a: Ast, mut g: Gen, i: u32) fails { Bad } {
             }
         }
         if !(lit(size) is .Some(_)) { fail Bad { pos: s.pos, msg: "'${s.name}' needs constant bounds here" } }
-        g.glob.push_str("$nm = internal global [$size x i8] zeroinitializer, align 16\n")
+        if s.blk == 0 { g.glob.push_str("$nm = internal global [$size x i8] zeroinitializer, align 16\n") }
         g.syms[i.to_u64()].glob = true
         g.syms[i.to_u64()].live = true
         g.syms[i.to_u64()].at = r.clone()
@@ -839,6 +894,7 @@ fn dummy_stor(a: Ast, mut g: Gen, i: u32, s: Sym) -> Stor fails { Bad } {
         return r
     }
     if s.rank == 0 {
+        if s.class { r.len = "%l$j" }
         if s.ty.b == .Chr { r.len = if s.lenk == .Star { "%l$j" } else { char_len(a, mut g, s)? } }
         if s.value {
             let t = g.slot(if s.ty.b == .Der || s.ty.b == .Chr { "[${if s.ty.b == .Chr { 1 } else { size_of(g, s.ty) }} x i8]" } else { lt(s.ty) })
@@ -882,10 +938,12 @@ fn param_list(a: Ast, g: Gen, p: u32) -> str {
         let s = g.syms[args[j].to_u64()].clone()
         out.push(", ptr %a$j")
         if s.external { out.push(", ptr %h$j") }
-        else if s.ty.b == .Chr && s.rank == 0 { out.push(", i64 %l$j") }
+        else if has_len(s) { out.push(", i64 %l$j") }
     }
     out
 }
+/// Scalars passed with a second word: the length of a CHARACTER, the dynamic type of a CLASS.
+fn has_len(s: Sym) -> bool { s.rank == 0 && (s.ty.b == .Chr || s.class) }
 /// LLVM return type; character, derived and array results go through `%res`.
 fn ret_type(g: Gen, p: u32) -> str {
     let i = g.procs[p.to_u64()].res
@@ -905,6 +963,7 @@ fn gen_proc(a: Ast, mut g: Gen, p: u32) fails { Bad } {
     // Scalars first: array bounds may depend on them.
     for i in pr.args { if g.syms[i.to_u64()].rank == 0 { let _ = stor(a, mut g, i)? } }
     for i in pr.args { let _ = stor(a, mut g, i)? }
+    layout(a, mut g, pr.scope)?
     let data = g.scopes[pr.scope.to_u64()].data.clone()
     for d in data { mark_data(a, mut g, d)? }
     let k: u64 = 0
@@ -972,13 +1031,195 @@ fn mark_data(a: Ast, mut g: Gen, d: u32) fails { Bad } {
         for o in a.rest(ls[j * 2], 0) {
             let r = o
             while a.k(r) == .ImpDo { r = a.kid(r, 4) }
-            while a.k(r) == .Call { r = a.kid(r, 0) }
+            while a.k(r) == .Call || a.k(r) == .Comp { r = a.kid(r, 0) }
             if a.k(r) != .Name { fail bad(a, o, "unsupported DATA object") }
             let i = Gen.var(a, mut g, r)?
             g.syms[i.to_u64()].save = true
         }
     }
 }
+/// `(x(i), i = 1, n)`: gathers the values in a table, then stores them with a run-time loop.
+fn data_loop(a: Ast, mut g: Gen, o: u32, mut cnt: Vec<i64>, val: Vec<u32>, mut at: u64) fails { Bad } {
+    let n = impdo_count(a, mut g, o)?
+    let x = o
+    while a.k(x) == .ImpDo { x = a.kid(x, 4) }
+    let t = ty_of(a, mut g, x)?.ty
+    if t.b == .Chr || t.b == .Der { fail bad(a, o, "implied DO in DATA is only supported for numeric and logical objects") }
+    let sz = size_of(g, t).to_i64()
+    let tab = g.temp("${n * sz}")
+    for i in 0..n {
+        while at < cnt.len() && cnt[at] == 0 { at += 1 }
+        if at == cnt.len() { fail bad(a, o, "DATA statement has fewer values than variables") }
+        cnt[at] -= 1
+        let v = ev(a, mut g, val[at], [])?
+        let w = convert(a, mut g, v, t, val[at])?
+        let p = g.gep(tab, "${i * sz}")
+        g.store(t, p, "0", w)
+    }
+    let k = g.slot("i64")
+    g.ln("store i64 0, ptr $k")
+    data_nest(a, mut g, o, t, tab, k)?
+}
+fn impdo_count(a: Ast, mut g: Gen, o: u32) -> i64 fails { Bad } {
+    if a.k(o) != .ImpDo {
+        if ty_of(a, mut g, o)?.r != 0 { fail bad(a, o, "expected an array element in implied DO") }
+        return 1
+    }
+    let lo = g.int_const(a, a.kid(o, 1))?
+    let hi = g.int_const(a, a.kid(o, 2))?
+    let st = if a.kid(o, 3) == 0 { 1 } else { g.int_const(a, a.kid(o, 3))? }
+    if st == 0 { fail bad(a, o, "DO step must not be zero") }
+    let n = (hi - lo + st) / st
+    let each: i64 = 0
+    for x in a.rest(o, 4) { each += impdo_count(a, mut g, x)? }
+    if n < 0 { 0 } else { n * each }
+}
+fn data_nest(a: Ast, mut g: Gen, o: u32, t: Ty, tab: str, k: str) fails { Bad } {
+    if a.k(o) != .ImpDo {
+        let c = g.op("load i64, ptr $k")
+        let p = g.gep(tab, g.mul(c, "${size_of(g, t)}"))
+        let v = g.load(t, p, "0")
+        let d = des(a, mut g, o)?
+        g.store(t, d.addr, "0", v)
+        let n = g.add(c, "1")
+        g.ln("store i64 $n, ptr $k")
+        return
+    }
+    let v = a.kid(o, 0)
+    let ty = ty_of(a, mut g, v)?.ty
+    let ad = des(a, mut g, v)?.addr
+    let l = do_open(a, mut g, ad, ty, a.kid(o, 1), a.kid(o, 2), a.kid(o, 3))?
+    for x in a.rest(o, 4) { data_nest(a, mut g, x, t, tab, k)? }
+    do_close(mut g, l)
+}
+
+/// Assigns the variables of a scope's COMMON and EQUIVALENCE statements to shared blocks.
+fn layout(a: Ast, mut g: Gen, sc: u32) fails { Bad } {
+    let list = g.scopes[sc.to_u64()].shared.clone()
+    if list.len() == 0 { return }
+    g.pun = true
+    let first = g.blocks.len()
+    // Where each COMMON block continues when several statements extend it.
+    let next: Map<str, i64> = Map.new()
+    for d in list {
+        if a.k(d) != .Common { continue }
+        for l in a.rest(d, 0) {
+            let nm = "@common.${a.s(l)}"
+            let b: u32 = 0
+            for i in 0..g.blocks.len() { if g.blocks[i].name == nm { b = (i + 1).to_u32() } }
+            if b == 0 {
+                g.blocks.push(Block { name: nm.clone(), size: 0 })
+                b = g.blocks.len().to_u32()
+            }
+            let at = next.get(nm) ?? 0
+            for x in a.rest(l, 0) {
+                let i = g.local(sc, a.s(x))
+                let n = fixed_size(a, mut g, i, x)?
+                if g.syms[i.to_u64()].blk != 0 { fail bad(a, x, "'${a.s(x)}' is already in a COMMON block") }
+                g.syms[i.to_u64()].blk = b
+                g.syms[i.to_u64()].off = at
+                at += n
+            }
+            next.insert(nm, at)
+        }
+    }
+    for d in list {
+        if a.k(d) != .Equiv { continue }
+        for l in a.rest(d, 0) {
+            let base: u32 = 0
+            let ref_: i64 = 0
+            for x in a.rest(l, 0) {
+                let i = Gen.var(a, mut g, if a.k(x) == .Name { x } else { a.kid(x, 0) })?
+                let _ = fixed_size(a, mut g, i, x)?
+                if g.syms[i.to_u64()].blk == 0 {
+                    g.blocks.push(Block { name: "@equiv.${g.blocks.len()}", size: 0 })
+                    g.syms[i.to_u64()].blk = g.blocks.len().to_u32()
+                }
+                let o = ref_offset(a, mut g, i, x)?
+                if base == 0 {
+                    base = i
+                    ref_ = o
+                    continue
+                }
+                let p = g.syms[base.to_u64()].clone()
+                let q = g.syms[i.to_u64()].clone()
+                let delta = p.off + ref_ - q.off - o
+                if p.blk == q.blk {
+                    if delta != 0 { fail bad(a, x, "conflicting EQUIVALENCE of '${q.name}'") }
+                    continue
+                }
+                // Merge the two blocks, keeping a COMMON block's own layout.
+                let keep_ = p.blk
+                let gone = q.blk
+                if g.blocks[(q.blk - 1).to_u64()].name.starts_with("@common") {
+                    if g.blocks[(p.blk - 1).to_u64()].name.starts_with("@common") { fail bad(a, x, "EQUIVALENCE cannot join two COMMON blocks") }
+                    keep_ = q.blk
+                    gone = p.blk
+                    delta = 0 - delta
+                }
+                for j in g.scopes[sc.to_u64()].order.clone() {
+                    if g.syms[j.to_u64()].blk == gone {
+                        g.syms[j.to_u64()].blk = keep_
+                        g.syms[j.to_u64()].off += delta
+                    }
+                }
+            }
+        }
+    }
+    let low_: Vec<i64> = []
+    for _ in g.blocks { low_.push(0) }
+    for i in g.scopes[sc.to_u64()].order.clone() {
+        let s = g.syms[i.to_u64()].clone()
+        if s.blk != 0 && s.off < low_[(s.blk - 1).to_u64()] {
+            if (s.blk - 1).to_u64() < first || g.blocks[(s.blk - 1).to_u64()].name.starts_with("@common") { fail bad(a, list[0], "EQUIVALENCE extends a COMMON block before its start") }
+            low_[(s.blk - 1).to_u64()] = s.off
+        }
+    }
+    for i in g.scopes[sc.to_u64()].order.clone() {
+        let s = g.syms[i.to_u64()].clone()
+        if s.blk == 0 { continue }
+        let b = (s.blk - 1).to_u64()
+        g.syms[i.to_u64()].off = s.off - low_[b]
+        let end = s.off - low_[b] + fixed_size(a, mut g, i, list[0])?
+        if end.to_u64() > g.blocks[b].size { g.blocks[b].size = end.to_u64() }
+    }
+}
+/// Size in bytes of a variable that must have constant shape and length.
+fn fixed_size(a: Ast, mut g: Gen, i: u32, x: u32) -> i64 fails { Bad } {
+    let s = g.syms[i.to_u64()].clone()
+    if s.kind != .Var || s.dummy || s.alloc || s.ptr || s.param || s.result || s.external { fail bad(a, x, "'${s.name}' cannot be in COMMON or EQUIVALENCE") }
+    let n = char_size(a, mut g, s)?
+    if s.rank == 0 { return n }
+    let .Some(c) = const_size(a, mut g, i)? else { fail bad(a, x, "'${s.name}' needs constant bounds here") }
+    n * c
+}
+fn char_size(a: Ast, mut g: Gen, s: Sym) -> i64 fails { Bad } {
+    if s.ty.b != .Chr { return size_of(g, s.ty).to_i64() }
+    if s.lenk == .Expr { g.int_const(a, s.lenx)? } else { 1 }
+}
+/// Byte offset of `x(i, j)` or `x(i:)` from the start of variable `i`.
+fn ref_offset(a: Ast, mut g: Gen, i: u32, x: u32) -> i64 fails { Bad } {
+    if a.k(x) == .Name { return 0 }
+    let s = g.syms[i.to_u64()].clone()
+    let el = char_size(a, mut g, s)?
+    if a.k(x) == .Call && a.k(a.kid(x, 0)) == .Name {
+        let q = a.kid(x, 1)
+        if s.rank == 0 && a.k(q) == .Range { return const_bound(a, mut g, a.kid(q, 0))? - 1 }
+        if a.n[x.to_u64()].kids.len() - 1 == s.rank.to_u64() {
+            let off: i64 = 0
+            let st = el
+            let ds = a.rest(s.dims, 0)
+            for j in 0..ds.len() {
+                let lo = const_bound(a, mut g, a.kid(ds[j], 0))?
+                off += (g.int_const(a, a.kid(x, j + 1))? - lo) * st
+                st *= g.int_const(a, a.kid(ds[j], 1))? - lo + 1
+            }
+            return off
+        }
+    }
+    fail bad(a, x, "unsupported EQUIVALENCE object")
+}
+
 fn gen_data(a: Ast, mut g: Gen, d: u32) fails { Bad } {
     let saved = g.enter_init()
     let ls = a.rest(d, 0)
@@ -997,7 +1238,10 @@ fn gen_data(a: Ast, mut g: Gen, d: u32) fails { Bad } {
         }
         let at: u64 = 0
         for o in a.rest(ls[j * 2], 0) {
-            if a.k(o) == .ImpDo { fail bad(a, o, "implied DO in DATA is not supported") }
+            if a.k(o) == .ImpDo {
+                data_loop(a, mut g, o, mut cnt, val, mut at)?
+                continue
+            }
             let t = ty_of(a, mut g, o)?
             let q = des(a, mut g, o)?
             let n: i64 = 1

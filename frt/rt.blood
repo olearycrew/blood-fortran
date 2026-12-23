@@ -12,6 +12,10 @@ extern service C {
     fn fclose(f: u64) -> i32 = "fclose"
     fn rewind(f: u64) = "rewind"
     fn remove(name: u64) -> i32 = "remove"
+    fn tmpfile() -> u64 = "tmpfile"
+    fn access(name: u64, mode: i32) -> i32 = "access"
+    fn localtime(t: u64) -> u64 = "localtime"
+    fn strftime(out: u64, max: u64, fmt: std.ffi.CStr, tm: u64) -> u64 = "strftime"
     fn malloc(n: u64) -> u64 = "malloc"
     fn realloc(p: u64, n: u64) -> u64 = "realloc"
     fn free(p: u64) = "free"
@@ -72,6 +76,7 @@ const DONE: u64 = 69 // list read hit '/'
 const UNITS: u64 = 70 // units 0-99
 const ACTIVE: u64 = 170 // a transfer is in progress
 const OUTER: u64 = 171 // saved state of the transfers this one interrupts
+const NAMES: u64 = 172 // C strings naming the files of units 0-99
 const NONE: u64 = 0xffffffffffffffff
 
 priv fn peek(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
@@ -641,6 +646,14 @@ priv fn next_edit(mut st: [u64], want: bool, reading: bool) needs { C, std.Unsaf
             }
             '/' => {
                 for _ in 0..n { new_record(mut st, reading) }
+            }
+            'h' => {
+                // Hollerith: the count says how many characters follow.
+                for i in 0..n {
+                    let ch = peek(st[FMT] + st[FPOS] + i)
+                    put(mut st, [ch])
+                }
+                st[FPOS] += n
             }
             ':' => if !want { return }
             's' => {

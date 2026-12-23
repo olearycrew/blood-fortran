@@ -46,7 +46,7 @@ priv fn decimal(x: f64, digits: u64) -> Dec needs { C, std.Unsafe } {
 
 priv fn special(x: f64, w: u64, plus: bool) -> Vec<u8> {
     if x != x { return std.bytes.of_str("NaN") }
-    let long = w == 0 || w >= 8
+    let long = w >= 8
     if x < 0.0 { return if long && w != 8 { std.bytes.of_str("-Infinity") } else { std.bytes.of_str("-Inf") } }
     if plus { return if long && w != 8 { std.bytes.of_str("+Infinity") } else { std.bytes.of_str("+Inf") } }
     if long { std.bytes.of_str("Infinity") } else { std.bytes.of_str("Inf") }
@@ -68,7 +68,7 @@ priv fn push_exp(mut o: Vec<u8>, e: i64, digits: u64, letter: u8) {
 
 /// Default (list-directed and G0) form: 9 or 17 significant digits, exponent form outside [0.1, 10**d).
 priv fn default_real(x: f64, k: i32) -> Vec<u8> needs { C, std.Unsafe } {
-    if !finite(x) { return special(x, 0, false) }
+    if !finite(x) { return special(x, 99, false) }
     let nd: u64 = if k == 4 { 9 } else { 17 }
     let o: Vec<u8> = []
     let r = decimal(x, nd)
@@ -153,6 +153,7 @@ priv fn put_real(mut st: [u64], x: f64, k: i32) needs { C, std.Unsafe } {
             let y = x
             let p = st[SCALE].to_i64()
             for _ in 0..p { y = y * 10.0 }
+            for _ in p..0 { y = y / 10.0 }
             field(mut st, fixed(y, w, if st[ED] == NONE { 0 } else { st[ED] }, plus), w)
         }
         'e' | 'd' | 's' | 'n' => field(mut st, exponential(st, x, c), w)
@@ -489,16 +490,21 @@ priv fn bad(mut st: [u64], what: str) needs { C, std.Unsafe } {
             return -1
         }
         let i = UNITS + u.to_u64()
-        if st[i] != 0 && u > 6 { let _ = C.fclose(st[i]) }
+        if st[i] != 0 && u != 0 && u != 5 && u != 6 { let _ = C.fclose(st[i]) }
         let nm: Vec<u8> = []
         for j in 0..len_trim_(name, nlen).to_u64() { nm.push(peek(name + j)) }
         if nlen < 0 { nm = std.bytes.of_str("fort.$u") }
         let p = cname(mut st, nm)
         let f: u64 = 0
         let shown = std.text.from_utf8_lossy(nm)
+        C.free(st[NAMES + u.to_u64()])
+        st[NAMES + u.to_u64()] = C.malloc(nm.len() + 1)
+        let _ = C.memcpy(st[NAMES + u.to_u64()], p, nm.len() + 1)
         if status == 110 {
             f = C.fopen(p, c"wx+")
-        } else if status == 114 || status == 115 {
+        } else if status == 115 {
+            f = C.tmpfile()
+        } else if status == 114 {
             f = C.fopen(p, c"w+")
         } else if position == 97 {
             f = C.fopen(p, c"a+")
@@ -516,12 +522,49 @@ priv fn bad(mut st: [u64], what: str) needs { C, std.Unsafe } {
     }
 }
 
-@export("frt_close") pub fn close(mut st: [u64], unit: i64) {
+@export("frt_close") pub fn close(mut st: [u64], unit: i64, delete: i32) {
     provide { C } {
         if unit < 0 || unit > 99 || unit == 0 || unit == 5 || unit == 6 { return }
         let i = UNITS + unit.to_u64()
         if st[i] != 0 { let _ = C.fclose(st[i]) }
+        if st[i] != 0 && delete != 0 && st[NAMES + unit.to_u64()] != 0 { let _ = C.remove(st[NAMES + unit.to_u64()]) }
         st[i] = 0
+    }
+}
+/// INQUIRE: bit 0 when the file exists (unit < 0), else when the unit is open.
+@export("frt_inquire") pub fn inquire(mut st: [u64], unit: i64, name: u64, nlen: i64) -> i32 {
+    provide { C, std.Unsafe } {
+        if unit >= 0 { return if unit <= 99 && st[UNITS + unit.to_u64()] != 0 { 1 } else { 0 } }
+        let nm: Vec<u8> = []
+        for j in 0..len_trim_(name, nlen).to_u64() { nm.push(peek(name + j)) }
+        let p = cname(mut st, nm)
+        if C.access(p, 0) == 0 { 1 } else { 0 }
+    }
+}
+/// Writes `YYYYMMDDhhmmss.mmm+hhmm` to `buf` and the eight VALUES of DATE_AND_TIME to `out`.
+@export("frt_date") pub fn date(mut st: [u64], buf: u64, out: u64) {
+    provide { C, std.Unsafe } {
+        let ts = tmp_(mut st, 16)
+        let _ = C.clock_gettime(0, ts)
+        let ms = load(ts + 8) / 1000000
+        let t = tmp_(mut st, 64)
+        let _ = C.strftime(t, 64, c"%Y%m%d%H%M%S.000%z", C.localtime(ts))
+        for i in 0..23u64 { poke(buf + i, peek(t + i)) }
+        poke(buf + 15, (ms / 100 + 48).to_u8())
+        poke(buf + 16, (ms / 10 % 10 + 48).to_u8())
+        poke(buf + 17, (ms % 10 + 48).to_u8())
+        let at: [u64; 9] = [0, 4, 6, 19, 8, 10, 12, 15, 21]
+        let n: [u64; 9] = [4, 2, 2, 2, 2, 2, 2, 3, 2]
+        for k in 0..8u64 {
+            let v: u64 = 0
+            for i in 0..n[k] { v = v * 10 + (peek(buf + at[k] + i) - 48).to_u64() }
+            let w = v.to_i64()
+            if k == 3 {
+                w = w * 60 + ((peek(buf + 21) - 48).to_i64() * 10 + (peek(buf + 22) - 48).to_i64())
+                if peek(buf + 18) == '-' { w = 0 - w }
+            }
+            store(out + k * 8, w.to_u64())
+        }
     }
 }
 @export("frt_rewind") pub fn rewind(st: [u64], unit: i64) {
