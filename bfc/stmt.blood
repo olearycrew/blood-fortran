@@ -1,0 +1,1156 @@
+/// Executable statements.
+namespace bfc
+
+fn block(a: Ast, mut g: Gen, b: u32) fails { Bad } {
+    for s in a.rest(b, 0) { stmt(a, mut g, s)? }
+}
+
+/// Starts a statement whose temporaries die with it; `finish` closes it.
+struct Mark { body: std.bytes.Bytes, used: bool }
+fn Gen.begin(mut g: Gen) -> Mark {
+    if g.f.term {
+        g.f.n += 1
+        g.f.body.push_str("dead${g.f.n}:\n")
+        g.f.term = false
+    }
+    let used = g.f.used
+    g.f.used = false
+    Mark { body: std.mem.replace(mut g.f.body, std.bytes.Bytes.new()), used }
+}
+fn Gen.finish(mut g: Gen, move m: Mark) {
+    let used = m.used
+    let body = std.mem.replace(mut g.f.body, m.body.clone())
+    if g.f.used {
+        let r = g.fresh()
+        g.f.body.push_str("  $r = call i64 @frt_mark($ST)\n")
+        g.f.body.push_bytes(body.view_of())
+        if !g.f.term { g.ln("call void @frt_release($ST, i64 $r)") }
+    } else { g.f.body.push_bytes(body.view_of()) }
+    g.f.used = used
+}
+
+fn cond(a: Ast, mut g: Gen, e: u32, what: str) -> str fails { Bad } {
+    let t = ty_of(a, mut g, e)?
+    if t.ty.b != .Log || t.r != 0 { fail bad(a, e, "$what requires a scalar LOGICAL expression") }
+    let m = g.begin()
+    let v = ev(a, mut g, e, [])?
+    g.finish(move m)
+    v.v
+}
+
+fn stmt(a: Ast, mut g: Gen, s: u32) fails { Bad } {
+    let k = a.k(s)
+    let nm = if k == .Assoc { a.s(s).replace("block ", "") } else { a.s(s) }
+    if nm == "" || (k != .If && k != .Select && k != .Assoc) { return exec(a, mut g, s)? }
+    // A named construct can be left with EXIT.
+    let x = g.lab("cx")
+    g.f.loops.push(Loop { name: nm, exit: x.clone(), cycle: "", is_do: false })
+    exec(a, mut g, s)?
+    g.f.loops.truncate(g.f.loops.len() - 1)
+    g.place(x)
+}
+fn exec(a: Ast, mut g: Gen, s: u32) fails { Bad } {
+    match a.k(s) {
+        .Continue => ()
+        .Label => {
+            if a.kid(s, 1) != 0 { return }
+            g.place("user.${a.s(s)}")
+            stmt(a, mut g, a.kid(s, 0))?
+        }
+        .Goto => {
+            if !has_label(a, g.procs[g.f.proc.to_u64()].node, a.s(s)) { fail bad(a, s, "label ${a.s(s)} is not defined") }
+            g.br("user.${a.s(s)}")
+        }
+        .If => {
+            let c = cond(a, mut g, a.kid(s, 0), "IF clause")?
+            let y = g.lab("then")
+            let n = g.lab("else")
+            let x = g.lab("fi")
+            let els = a.kid(s, 2)
+            g.cbr(c, y, if els != 0 { n } else { x })
+            g.place(y)
+            block(a, mut g, a.kid(s, 1))?
+            if !g.f.term { g.br(x) }
+            if els != 0 {
+                g.place(n)
+                if a.k(els) == .If { stmt(a, mut g, els)? } else { block(a, mut g, els)? }
+            }
+            g.place(x)
+        }
+        .Do => {
+            let v = a.kid(s, 0)
+            let t = ty_of(a, mut g, v)?
+            if t.ty.b != .Int || t.r != 0 { fail bad(a, v, "DO variable '${a.s(v)}' must be a scalar INTEGER") }
+            let i = Gen.var(a, mut g, v)?
+            if !definable(g, i) { fail bad(a, v, "DO variable '${a.s(v)}' cannot be modified") }
+            let m = g.begin()
+            let ad = des(a, mut g, v)?.addr
+            let l = do_open(a, mut g, ad, t.ty, a.kid(s, 1), a.kid(s, 2), a.kid(s, 3))?
+            // do_open leaves the loop header open, so its temporaries last until the procedure returns.
+            keep(mut g, move m)
+            g.f.loops.push(Loop { name: a.s(s), exit: l.exit.clone(), cycle: l.latch.clone(), is_do: true })
+            let was = std.mem.replace(mut g.syms[i.to_u64()].ro, true)
+            block(a, mut g, a.kid(s, 4))?
+            g.syms[i.to_u64()].ro = was
+            g.f.loops.truncate(g.f.loops.len() - 1)
+            do_close(mut g, l)
+        }
+        .While => {
+            let h = g.lab("wh")
+            let b = g.lab("wb")
+            let x = g.lab("wx")
+            g.place(h)
+            if a.kid(s, 0) != 0 {
+                let c = cond(a, mut g, a.kid(s, 0), "DO WHILE")?
+                g.cbr(c, b, x)
+                g.place(b)
+            }
+            g.f.loops.push(Loop { name: a.s(s), exit: x.clone(), cycle: h.clone(), is_do: true })
+            block(a, mut g, a.kid(s, 1))?
+            g.f.loops.truncate(g.f.loops.len() - 1)
+            g.br(h)
+            g.place(x)
+        }
+        .Exit | .Cycle => {
+            let k = g.f.loops.len()
+            let cyc = a.k(s) == .Cycle
+            while k > 0 && (if a.s(s) == "" { !g.f.loops[k - 1].is_do } else { g.f.loops[k - 1].name != a.s(s) || (cyc && !g.f.loops[k - 1].is_do) }) { k -= 1 }
+            if k == 0 {
+                fail bad(a, s, if a.s(s) == "" { "EXIT or CYCLE outside of a loop" } else { "no enclosing construct named '${a.s(s)}'" })
+            }
+            g.br(if a.k(s) == .Exit { g.f.loops[k - 1].exit.clone() } else { g.f.loops[k - 1].cycle.clone() })
+        }
+        .Return => g.br("ret")
+        .Select => select(a, mut g, s)?
+        .Conc => concurrent(a, mut g, s)?
+        .Assoc => associate(a, mut g, s)?
+        _ => {
+            let m = g.begin()
+            simple(a, mut g, s)?
+            g.finish(move m)
+        }
+    }
+}
+/// Closes a statement without releasing its temporaries.
+fn keep(mut g: Gen, move m: Mark) {
+    let body = std.mem.replace(mut g.f.body, m.body.clone())
+    g.f.body.push_bytes(body.view_of())
+    if g.f.used { g.f.ptmp = true }
+    g.f.used = m.used
+}
+
+fn has_label(a: Ast, n: u32, l: str) -> bool {
+    if a.k(n) == .Label && a.s(n) == l && a.kid(n, 1) == 0 { return true }
+    let unit = a.k(n) == .Program || a.k(n) == .Sub || a.k(n) == .Func
+    let ks = a.rest(n, 0)
+    for i in 0..ks.len() { if ks[i] != 0 && !(unit && i == 5) && has_label(a, ks[i], l) { return true } }
+    false
+}
+fn find_format(a: Ast, n: u32, l: str) -> u32 {
+    if a.k(n) == .Label && a.s(n) == l && a.kid(n, 1) != 0 { return a.kid(n, 1) }
+    let unit = a.k(n) == .Program || a.k(n) == .Sub || a.k(n) == .Func
+    let ks = a.rest(n, 0)
+    for i in 0..ks.len() {
+        if ks[i] != 0 && !(unit && i == 5) {
+            let r = find_format(a, ks[i], l)
+            if r != 0 { return r }
+        }
+    }
+    0
+}
+
+fn simple(a: Ast, mut g: Gen, s: u32) fails { Bad } {
+    match a.k(s) {
+        .Assign => assign(a, mut g, a.kid(s, 0), a.kid(s, 1), .None)?
+        .PtrAssign => ptr_assign(a, mut g, a.kid(s, 0), a.kid(s, 1))?
+        .CallS => call_stmt(a, mut g, a.kid(s, 0))?
+        .Stop => {
+            let er = if a.s(s) == "error" { "1" } else { "0" }
+            let c = a.kid(s, 0)
+            if c == 0 {
+                g.ln("call void @frt_stop($ST, i32 $er, i32 0, i64 0, ptr null, i64 0)")
+            } else {
+                let v = ev(a, mut g, c, [])?
+                if v.ty.b == .Int { g.ln("call void @frt_stop($ST, i32 $er, i32 1, i64 ${g.i64_of(v)}, ptr null, i64 0)") }
+                else if v.ty.b == .Chr { g.ln("call void @frt_stop($ST, i32 $er, i32 2, i64 0, ptr ${v.v}, i64 ${v.len})") }
+                else { fail bad(a, c, "STOP code must be INTEGER or CHARACTER") }
+            }
+            g.ln("unreachable")
+            g.f.term = true
+        }
+        .Print => {
+            let kids = a.rest(s, 0)
+            transfer(a, mut g, s, false, 0, kids[0], [], kids)?
+        }
+        .Write | .Read => {
+            let ctl = a.kid(s, 0)
+            transfer(a, mut g, s, a.k(s) == .Read, ctl, 0, a.rest(ctl, 0), a.rest(s, 0))?
+        }
+        .Open => open_stmt(a, mut g, a.kid(s, 0))?
+        .Close | .Rewind => {
+            let c = a.kid(s, 0)
+            for x in a.rest(c, 0) { if a.k(x) == .Kw && a.s(x) != "unit" && a.s(x) != "iostat" { fail bad(a, x, "'${a.s(x)}=' is not supported here") } }
+            let u = named(a, c, "unit", 0)
+            if u == 0 { fail bad(a, s, "missing unit") }
+            g.ln("call void @frt_${if a.k(s) == .Close { "close" } else { "rewind" }}($ST, i64 ${int_arg(a, mut g, u)?})")
+            put_int(a, mut g, named(a, c, "iostat", 99), "0")?
+        }
+        .Alloc => allocate(a, mut g, s)?
+        .Dealloc => deallocate(a, mut g, s)?
+        .Nullify => {
+            for x in a.rest(s, 0) {
+                let d = des(a, mut g, x)?
+                if !d.ptr { fail bad(a, x, "argument of NULLIFY must be a POINTER") }
+                g.zero(d.slot, "${if d.r > 0 { 16 + 24 * d.r } else { 16 }}")
+            }
+        }
+        .Where => where_(a, mut g, s, .None)?
+        _ => fail bad(a, s, "unsupported statement")
+    }
+}
+/// Stores an `i64` operand in the INTEGER variable `x`, if there is one.
+fn put_int(a: Ast, mut g: Gen, x: u32, v: str) fails { Bad } {
+    if x == 0 { return }
+    let t = ty_of(a, mut g, x)?
+    if t.ty.b != .Int || t.r != 0 || !is_designator(a, mut g, x)? { fail bad(a, x, "expected a scalar INTEGER variable") }
+    let d = des(a, mut g, x)?
+    let w = convert(a, mut g, Val { ty: INT8, v: v.clone() }, t.ty, x)?
+    g.store(t.ty, d.addr, "0", w)
+}
+/// Positional item `i` of a List node, or the one named `kw`.
+fn named(a: Ast, l: u32, kw: str, i: u64) -> u32 {
+    let n: u64 = 0
+    for x in a.rest(l, 0) {
+        if a.k(x) == .Kw {
+            if a.s(x) == kw { return a.kid(x, 0) }
+        } else {
+            if n == i { return x }
+            n += 1
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------- assignment
+
+fn check_target(a: Ast, mut g: Gen, l: u32) fails { Bad } {
+    if !is_designator(a, mut g, l)? { fail bad(a, l, "the left side of an assignment must be a variable") }
+    let i = root(a, g, l)
+    if i == 0 || definable(g, i) { return }
+    let s = g.syms[i.to_u64()].name.clone()
+    fail bad(a, l, if g.syms[i.to_u64()].param { "named constant '$s' cannot be assigned" } else { "'$s' cannot be assigned here: it is INTENT(IN), an active DO variable or an expression" })
+}
+
+fn same_ref(a: Ast, x: u32, y: u32) -> bool {
+    if a.k(x) != a.k(y) || a.s(x) != a.s(y) { return false }
+    let p = a.rest(x, 0)
+    let q = a.rest(y, 0)
+    if p.len() != q.len() { return false }
+    for i in 0..p.len() { if !same_ref(a, p[i], q[i]) { return false } }
+    true
+}
+/// Whether evaluating `r` elementwise could read elements of `l` already overwritten.
+fn overlaps(a: Ast, mut g: Gen, r: u32, l: u32, strict: bool) -> bool fails { Bad } {
+    if r == 0 || a.k(r) == .Nil { return false }
+    if a.k(r) != .Kw && a.k(r) != .ImpDo && a.k(r) != .Range && a.k(r) != .Spec && a.k(r) != .Star {
+        if ty_of(a, mut g, r)?.r == 0 { return false }
+        if is_designator(a, mut g, r)? {
+            let i = root(a, g, r)
+            let j = root(a, g, l)
+            if i == j { return strict || !same_ref(a, r, l) }
+            let p = g.syms[i.to_u64()].clone()
+            let q = g.syms[j.to_u64()].clone()
+            return (p.ptr || p.target || p.ty.b == .Der) && (q.ptr || q.target || q.ty.b == .Der)
+        }
+    }
+    let views = strict || (a.k(r) == .Call && a.k(a.kid(r, 0)) == .Name && (a.s(a.kid(r, 0)) == "transpose" || a.s(a.kid(r, 0)) == "reshape"))
+    for x in a.rest(r, if a.k(r) == .Call { 1 } else { 0 }) { if overlaps(a, mut g, x, l, views)? { return true } }
+    false
+}
+
+/// Prepares the right side, into a temporary when the assignment overlaps itself.
+fn prep_rhs(a: Ast, mut g: Gen, l: u32, r: u32) fails { Bad } {
+    if ty_of(a, mut g, r)?.r > 0 && overlaps(a, mut g, r, l, false)? {
+        let x = materialize(a, mut g, r)?
+        g.f.arrs.insert(r, x)
+    } else { prep(a, mut g, r)? }
+}
+
+fn assign(a: Ast, mut g: Gen, l: u32, r: u32, mask: Option<Arr>) fails { Bad } {
+    check_target(a, mut g, l)?
+    let tl = ty_of(a, mut g, l)?
+    let t = ty_of(a, mut g, r)?
+    if t.r != 0 && t.r != tl.r { fail bad(a, r, "incompatible ranks ${tl.r} and ${t.r} in assignment") }
+    let ok = tl.ty == t.ty || (is_num(tl.ty) && is_num(t.ty)) || (tl.ty.b == .Log && t.ty.b == .Log)
+    if !ok { fail bad(a, r, "cannot convert ${g.ty_name(t.ty)} to ${g.ty_name(tl.ty)} in assignment") }
+    if a.k(l) != .Call && (tl.r == 0 || t.r > 0) {
+        let d = des(a, mut g, l)?
+        if d.alloc {
+            if tl.r > 0 { prep_rhs(a, mut g, l, r)? }
+            return assign_alloc(a, mut g, d, r)?
+        }
+    }
+    if tl.r == 0 {
+        let v = ev(a, mut g, r, [])?
+        let w = convert(a, mut g, v, tl.ty, r)?
+        let d = des(a, mut g, l)?
+        g.store(d.ty, d.addr, d.len, w)
+        return
+    }
+    prep_rhs(a, mut g, l, r)?
+    let d = des(a, mut g, l)?
+    store_all(a, mut g, d, r, mask)?
+}
+
+/// Stores prepared `r` into every element of the array `d`.
+fn store_all(a: Ast, mut g: Gen, d: D, r: u32, mask: Option<Arr>) fails { Bad } {
+    if ty_of(a, mut g, r)?.r > 0 {
+        let ext = shape(a, mut g, r)?
+        for j in 0..ext.len() { same_extent(a, mut g, r, d.arr.ext[j], ext[j], "different shape for array assignment on dimension ${j + 1}")? }
+    }
+    let ix = g.open_loops(d.arr.ext)
+    let skip = ""
+    if mask is .Some(m) {
+        let c = g.load(LOG4, g.elem(m, ix), "0").v
+        let y = g.lab("my")
+        skip = g.lab("mn")
+        g.cbr(c, y, skip)
+        g.place(y)
+    }
+    let v = ev(a, mut g, r, ix)?
+    let w = convert(a, mut g, v, d.ty, r)?
+    g.store(d.ty, g.elem(d.arr, ix), d.arr.el, w)
+    if skip != "" { g.place(skip) }
+    g.close_loops(d.arr.ext.len())
+}
+
+fn Gen.heap(mut g: Gen, ty: Ty, n: str) -> str {
+    let m = g.add(n, "1")
+    if ty.b == .Der { g.op("call ptr @calloc(i64 1, i64 $m)") } else { g.op("call ptr @malloc(i64 $m)") }
+}
+
+/// Assignment to an allocatable, (re)allocating it when needed. Array sources are already prepared.
+fn assign_alloc(a: Ast, mut g: Gen, d: D, r: u32) fails { Bad } {
+    let old = g.op("load ptr, ptr ${d.slot}$DESC")
+    if d.r == 0 {
+        let v = ev(a, mut g, r, [])?
+        let w = convert(a, mut g, v, d.ty, r)?
+        if d.colon {
+            let p = g.heap(CHR, w.len)
+            g.store(CHR, p, w.len, w)
+            g.ln("call void @free(ptr $old)")
+            g.ln("store ptr $p, ptr ${d.slot}$DESC")
+            let q = g.gep(d.slot, "8")
+            g.ln("store i64 ${w.len}, ptr $q$DESC")
+            return
+        }
+        let null = g.op("icmp eq ptr $old, null")
+        let y = g.lab("new")
+        let n = g.lab("set")
+        g.cbr(null, y, n)
+        g.place(y)
+        let fresh = g.heap(d.ty, if d.ty.b == .Chr { d.len.clone() } else { "${size_of(g, d.ty)}" })
+        g.ln("store ptr $fresh, ptr ${d.slot}$DESC")
+        if d.ty.b == .Der { init_der(a, mut g, d.ty.d, fresh)? }
+        g.place(n)
+        let p = g.op("load ptr, ptr ${d.slot}$DESC")
+        g.store(d.ty, p, d.len, w)
+        return
+    }
+    if ty_of(a, mut g, r)?.r == 0 {
+        prep(a, mut g, r)?
+        return store_all(a, mut g, d, r, .None)?
+    }
+    if !(g.f.arrs.contains(r)) { prep(a, mut g, r)? }
+    let ext = shape(a, mut g, r)?
+    let el = d.arr.el.clone()
+    if d.colon {
+        let zero: Vec<str> = []
+        for _ in ext { zero.push("0") }
+        el = if g.f.arrs.get_view(r) is .Some(x) { x.el.clone() } else { ev(a, mut g, r, zero)?.len }
+    }
+    let same = g.op("icmp ne ptr $old, null")
+    for j in 0..ext.len() {
+        let c = g.op("icmp eq i64 ${d.arr.ext[j]}, ${ext[j]}")
+        same = g.op("and i1 $same, $c")
+    }
+    if d.colon {
+        let c = g.op("icmp eq i64 ${d.arr.el}, $el")
+        same = g.op("and i1 $same, $c")
+    }
+    let y = g.lab("new")
+    let n = g.lab("set")
+    g.cbr(same, n, y)
+    g.place(y)
+    let x = Arr { ty: d.ty, base: "", el: el.clone() }
+    let st = el
+    for e in ext {
+        x.lb.push("1")
+        x.ext.push(e.clone())
+        x.st.push(st.clone())
+        st = g.mul(st, e)
+    }
+    x.base = g.heap(d.ty, st)
+    init_elems(a, mut g, x)?
+    // The source may view the old storage only through a copy made by prep_rhs, so freeing is safe.
+    g.ln("call void @free(ptr $old)")
+    g.set_desc(d.slot, x)
+    g.place(n)
+    let t = D { ty: d.ty, r: d.r, arr: no_arr(d.ty), colon: d.colon }
+    deref(mut g, mut t, d.slot, d.len)
+    store_all(a, mut g, t, r, .None)?
+}
+
+fn ptr_assign(a: Ast, mut g: Gen, l: u32, r: u32) fails { Bad } {
+    if a.k(l) == .Call { fail bad(a, l, "pointer bounds remapping is not supported") }
+    let d = des(a, mut g, l)?
+    if !d.ptr { fail bad(a, l, "left side of pointer assignment must be a POINTER") }
+    let n: u64 = if d.r > 0 { 16 + 24 * d.r.to_u64() } else { 16 }
+    if a.k(r) == .Call && a.k(a.kid(r, 0)) == .Name && a.s(a.kid(r, 0)) == "null" {
+        g.zero(d.slot, "$n")
+        return
+    }
+    let t = ty_of(a, mut g, r)?
+    if t.ty != d.ty { fail bad(a, r, "pointer and target have different types (${g.ty_name(d.ty)} and ${g.ty_name(t.ty)})") }
+    if t.r != d.r { fail bad(a, r, "pointer and target have different ranks (${d.r} and ${t.r})") }
+    if !is_designator(a, mut g, r)? {
+        if a.k(r) == .Call && d.r == 0 && d.ty.b == .Der {
+            let v = ev(a, mut g, r, [])?
+            g.ln("store ptr ${v.v}, ptr ${d.slot}$DESC")
+            return
+        }
+        fail bad(a, r, "pointer target must be a variable")
+    }
+    let i = root(a, g, r)
+    let q = des(a, mut g, r)?
+    let sy = g.syms[i.to_u64()].clone()
+    if !q.ptr && !sy.target && !sy.ptr && !through_pointer(a, mut g, r)? { fail bad(a, r, "pointer target '${sy.name}' has neither the TARGET nor the POINTER attribute") }
+    if d.r > 0 { g.set_desc(d.slot, q.arr) } else {
+        g.ln("store ptr ${q.addr}, ptr ${d.slot}$DESC")
+        if d.colon {
+            let p = g.gep(d.slot, "8")
+            g.ln("store i64 ${q.len}, ptr $p$DESC")
+        }
+    }
+}
+/// Whether some component on the way to `e` is a pointer.
+fn through_pointer(a: Ast, mut g: Gen, e: u32) -> bool fails { Bad } {
+    let x = e
+    while a.k(x) == .Call || a.k(x) == .Comp {
+        if a.k(x) == .Comp && Gen.field(a, mut g, x)? is .Some(f) && f.ptr { return true }
+        x = a.kid(x, 0)
+    }
+    false
+}
+
+fn where_(a: Ast, mut g: Gen, s: u32, outer: Option<Arr>) fails { Bad } {
+    let m = a.kid(s, 0)
+    let t = ty_of(a, mut g, m)?
+    if t.ty.b != .Log || t.r == 0 { fail bad(a, m, "WHERE mask must be a LOGICAL array") }
+    let raw = materialize(a, mut g, m)?
+    let on = raw.clone()
+    let off: Option<Arr> = .None
+    if outer is .Some(o) {
+        on = new_arr(mut g, LOG4, "4", raw.ext)
+        combine(mut g, on, raw, o, false)
+    }
+    if a.kid(s, 2) != 0 {
+        let z = new_arr(mut g, LOG4, "4", raw.ext)
+        combine(mut g, z, raw, outer ?? raw, true)
+        off = .Some(move z)
+    }
+    for x in a.rest(a.kid(s, 1), 0) {
+        if a.k(x) != .Assign { fail bad(a, x, "only assignments are allowed inside WHERE") }
+        if ty_of(a, mut g, a.kid(x, 0))?.r != t.r { fail bad(a, x, "assignment inside WHERE must match the mask's rank") }
+        let l = a.kid(x, 0)
+        check_target(a, mut g, l)?
+        prep_rhs(a, mut g, l, a.kid(x, 1))?
+        let d = des(a, mut g, l)?
+        for j in 0..raw.ext.len() { same_extent(a, mut g, x, d.arr.ext[j], raw.ext[j], "WHERE mask and assignment have different shapes")? }
+        store_all(a, mut g, d, a.kid(x, 1), .Some(on.clone()))?
+    }
+    let e = a.kid(s, 2)
+    if e == 0 { return }
+    if a.k(e) == .Where { return where_(a, mut g, e, off)? }
+    let .Some(o) = off else { return }
+    for x in a.rest(e, 0) {
+        if a.k(x) != .Assign { fail bad(a, x, "only assignments are allowed inside WHERE") }
+        let l = a.kid(x, 0)
+        check_target(a, mut g, l)?
+        prep_rhs(a, mut g, l, a.kid(x, 1))?
+        let d = des(a, mut g, l)?
+        store_all(a, mut g, d, a.kid(x, 1), .Some(o.clone()))?
+    }
+}
+/// z = outer .and. m, or z = outer .and. .not. m; `outer` equal to `m` in the latter stands for no outer mask.
+fn combine(mut g: Gen, z: Arr, m: Arr, outer: Arr, invert: bool) {
+    let ix = g.open_loops(z.ext)
+    let v = g.load(LOG4, g.elem(m, ix), "0").v
+    if invert { v = g.op("xor i1 $v, true") }
+    if !(invert && outer.base == m.base) {
+        let o = g.load(LOG4, g.elem(outer, ix), "0").v
+        v = g.op("and i1 $v, $o")
+    }
+    g.store(LOG4, g.elem(z, ix), "0", Val { ty: LOG4, v })
+    g.close_loops(z.ext.len())
+}
+
+// ---------------------------------------------------------------- constructs
+
+fn select(a: Ast, mut g: Gen, s: u32) fails { Bad } {
+    let e = a.kid(s, 0)
+    let t = ty_of(a, mut g, e)?
+    if t.r != 0 || (t.ty.b != .Int && t.ty.b != .Chr && t.ty.b != .Log) { fail bad(a, e, "SELECT CASE needs an INTEGER, CHARACTER or LOGICAL scalar") }
+    let m = g.begin()
+    let v = ev(a, mut g, e, [])?
+    keep(mut g, move m)
+    let done = g.lab("sd")
+    let dflt: u32 = 0
+    let seen: Vec<(i64, i64)> = []
+    for c in a.rest(s, 1) {
+        if a.s(c) == "default" {
+            if dflt != 0 { fail bad(a, c, "more than one CASE DEFAULT") }
+            dflt = c
+            continue
+        }
+        let body = g.lab("cb")
+        let next = g.lab("cn")
+        for x in a.rest(c, 1) {
+            let lo = x
+            let hi = x
+            if a.k(x) == .Range {
+                lo = a.kid(x, 0)
+                hi = a.kid(x, 1)
+            }
+            let ok = "true"
+            for side in 0..2u64 {
+                let q = if side == 0 { lo } else { hi }
+                if q == 0 { continue }
+                let qt = ty_of(a, mut g, q)?.ty
+                if qt.b != t.ty.b { fail bad(a, q, "CASE value is ${g.ty_name(qt)} but the selector is ${g.ty_name(t.ty)}") }
+                if t.ty.b == .Int && !(cint(a, mut g, q)? is .Some(_)) { fail bad(a, q, "CASE value must be constant") }
+                let w = ev(a, mut g, q, [])?
+                if t.ty.b == .Log {
+                    ok = g.op("icmp eq i1 ${v.v}, ${w.v}")
+                } else {
+                    let r = compare(a, mut g, q, if a.k(x) != .Range { "==" } else if side == 0 { ">=" } else { "<=" }, v, w)?.v
+                    ok = g.op("and i1 $ok, $r")
+                }
+                if a.k(x) != .Range { break }
+            }
+            if t.ty.b == .Int {
+                let p = cint(a, mut g, lo)? ?? -9223372036854775807
+                let q = cint(a, mut g, hi)? ?? 9223372036854775807
+                for z in seen { if p <= z.1 && q >= z.0 { fail bad(a, x, "CASE value overlaps an earlier CASE") } }
+                seen.push((p, q))
+            }
+            let more = g.lab("ct")
+            g.cbr(ok, body, more)
+            g.place(more)
+        }
+        g.br(next)
+        g.place(body)
+        block(a, mut g, a.kid(c, 0))?
+        if !g.f.term { g.br(done) }
+        g.place(next)
+    }
+    if dflt != 0 { block(a, mut g, a.kid(dflt, 0))? }
+    g.place(done)
+}
+
+/// DO CONCURRENT and FORALL, run as ordinary nested loops.
+fn concurrent(a: Ast, mut g: Gen, s: u32) fails { Bad } {
+    let ks = a.rest(s, 0)
+    let n = ks.len() - 2
+    let body = ks[n + 1]
+    if a.s(s) == "forall" {
+        for x in a.rest(body, 0) {
+            if a.k(x) != .Assign { fail bad(a, x, "only assignments are allowed inside FORALL") }
+            // Running in order is only right when no iteration reads what another writes.
+            if mentions(a, a.kid(x, 1), a.kid(x, 0)) { fail bad(a, x, "FORALL whose right side reads the assigned array is not supported") }
+        }
+    }
+    let save = g.sc
+    let loops: Vec<DoL> = []
+    let inner = g.scope(save, g.f.proc)
+    let slots: Vec<str> = []
+    for i in 0..n {
+        let v = a.kid(ks[i], 0)
+        let j = g.find(a.s(v))
+        let ty = if j != 0 { g.syms[j.to_u64()].ty } else { INT4 }
+        let p = g.slot(lt(ty))
+        let _ = g.define(inner, Sym { name: a.s(v), kind: .Var, ty, live: true, at: Stor { addr: p.clone() }, pos: 1 })
+        slots.push(p)
+    }
+    for i in 0..n {
+        let ty = g.syms[g.local(inner, a.s(a.kid(ks[i], 0))).to_u64()].ty
+        g.sc = save
+        let m = g.begin()
+        let l = do_open(a, mut g, slots[i], ty, a.kid(ks[i], 1), a.kid(ks[i], 2), a.kid(ks[i], 3))?
+        keep(mut g, move m)
+        loops.push(move l)
+    }
+    g.sc = inner
+    let cyc = g.lab("cc")
+    if ks[n] != 0 {
+        let c = cond(a, mut g, ks[n], "DO CONCURRENT mask")?
+        let y = g.lab("my")
+        g.cbr(c, y, cyc)
+        g.place(y)
+    }
+    g.f.loops.push(Loop { name: a.s(s), exit: loops[0].exit.clone(), cycle: cyc.clone(), is_do: true })
+    block(a, mut g, body)?
+    g.f.loops.truncate(g.f.loops.len() - 1)
+    g.place(cyc)
+    for i in 0..n { do_close(mut g, loops[n - 1 - i]) }
+    g.sc = save
+}
+fn mentions(a: Ast, r: u32, l: u32) -> bool {
+    let x = l
+    while a.k(x) == .Call || a.k(x) == .Comp { x = a.kid(x, 0) }
+    if a.k(r) == .Name { return a.s(r) == a.s(x) }
+    for k in a.rest(r, 0) { if k != 0 && mentions(a, k, l) { return true } }
+    false
+}
+
+fn associate(a: Ast, mut g: Gen, s: u32) fails { Bad } {
+    let save = g.sc
+    let sc = g.scope(save, g.f.proc)
+    if a.s(s).starts_with("block ") {
+        g.sc = sc
+        for d in a.rest(a.kid(s, 0), 0) { declare(a, mut g, d)? }
+        for i in g.scopes[sc.to_u64()].order.clone() {
+            if g.syms[i.to_u64()].kind == .Var && !g.syms[i.to_u64()].param { let _ = stor(a, mut g, i)? }
+        }
+        block(a, mut g, a.kid(s, 1))?
+        for i in g.scopes[sc.to_u64()].order.clone() {
+            let y = g.syms[i.to_u64()].clone()
+            if y.kind == .Var && y.alloc && !y.glob && !g.f.term {
+                let p = g.op("load ptr, ptr ${y.at.addr}$DESC")
+                g.ln("call void @free(ptr $p)")
+            }
+        }
+        g.sc = save
+        return
+    }
+    let m = g.begin()
+    for k in a.rest(a.kid(s, 0), 0) {
+        let e = a.kid(k, 0)
+        let t = ty_of(a, mut g, e)?
+        let y = Sym { name: a.s(k), kind: .Var, ty: t.ty, rank: t.r, live: true, pos: a.pos(k) }
+        let dz = is_designator(a, mut g, e)?
+        if dz {
+            let i = root(a, g, e)
+            y.ro = i != 0 && !definable(g, i)
+            y.target = i != 0 && (g.syms[i.to_u64()].target || g.syms[i.to_u64()].ptr)
+        } else { y.ro = true }
+        if t.r > 0 {
+            let x = arr(a, mut g, e)?
+            y.at = Stor { len: x.el.clone(), arr: .Some(x) }
+        } else if dz {
+            let d = des(a, mut g, e)?
+            y.at = Stor { addr: d.addr, len: d.len }
+        } else {
+            let v = ev(a, mut g, e, [])?
+            if t.ty.b == .Chr || t.ty.b == .Der { y.at = Stor { addr: v.v, len: v.len } } else {
+                let p = g.slot(lt(t.ty))
+                g.store(t.ty, p, "0", v)
+                y.at = Stor { addr: p }
+            }
+        }
+        let _ = g.define(sc, move y)
+    }
+    keep(mut g, move m)
+    g.sc = sc
+    block(a, mut g, a.kid(s, 1))?
+    g.sc = save
+}
+
+// ---------------------------------------------------------------- allocation
+
+fn allocate(a: Ast, mut g: Gen, s: u32) fails { Bad } {
+    let stat = named(a, s, "stat", 99)
+    let source = named(a, s, "source", 99)
+    let mold = named(a, s, "mold", 99)
+    let n: u64 = 0
+    for x0 in a.rest(s, 0) {
+        let x = x0
+        if a.k(x) == .Kw {
+            let w = a.s(x)
+            if w != "stat" && w != "source" && w != "mold" && w != "errmsg" { fail bad(a, x, "unknown ALLOCATE option '$w'") }
+            continue
+        }
+        n += 1
+        // `character(len=n) :: s` parses as a section whose stride is the object.
+        let clen = ""
+        if a.k(x) == .Range && a.k(a.kid(x, 0)) == .Call && a.s(a.kid(a.kid(x, 0), 0)) == "character" {
+            clen = g.pos0(int_arg(a, mut g, iarg(a, a.kid(x, 0), 0, "len"))?)
+            x = a.kid(x, 2)
+        }
+        let dims: Vec<u32> = []
+        let b = x
+        if a.k(x) == .Call {
+            b = a.kid(x, 0)
+            dims = a.rest(x, 1)
+        }
+        if !is_designator(a, mut g, b)? { fail bad(a, x, "cannot ALLOCATE this") }
+        let d = des(a, mut g, b)?
+        if !d.alloc && !d.ptr { fail bad(a, x, "allocate-object must be ALLOCATABLE or a POINTER") }
+        if d.r.to_u64() != dims.len() && !(dims.len() == 0 && (source != 0 || mold != 0)) { fail bad(a, x, "array shape in ALLOCATE has ${dims.len()} dimensions, not ${d.r}") }
+        let after = g.lab("al")
+        if d.alloc {
+            let old = g.op("load ptr, ptr ${d.slot}$DESC")
+            let ok = g.op("icmp eq ptr $old, null")
+            if stat == 0 { g.guard(ok, a.pos(x), "Attempting to allocate already allocated variable '${a.s(b)}'") } else {
+                let y = g.lab("ok")
+                let z = g.lab("dup")
+                g.cbr(ok, y, z)
+                g.place(z)
+                put_int(a, mut g, stat, "5014")?
+                g.br(after)
+                g.place(y)
+            }
+        }
+        if source != 0 && ty_of(a, mut g, source)?.ty != d.ty { fail bad(a, source, "SOURCE= type differs from the allocate-object") }
+        if d.r == 0 {
+            if d.ty.b == .Chr && clen == "" {
+                if !d.colon { clen = d.len.clone() } else if source != 0 { clen = ev(a, mut g, source, [])?.len } else { fail bad(a, x, "ALLOCATE of deferred-length character needs a type-spec or SOURCE=") }
+            }
+            let sz = if d.ty.b == .Chr { clen.clone() } else { "${size_of(g, d.ty)}" }
+            let p = g.heap(d.ty, sz)
+            g.ln("store ptr $p, ptr ${d.slot}$DESC")
+            if d.colon {
+                let q = g.gep(d.slot, "8")
+                g.ln("store i64 $clen, ptr $q$DESC")
+            }
+            if d.ty.b == .Der { init_der(a, mut g, d.ty.d, p)? }
+            if source != 0 {
+                let v = ev(a, mut g, source, [])?
+                g.store(d.ty, p, clen, v)
+            }
+        } else {
+            let y = Arr { ty: d.ty, base: "", el: if clen != "" { clen } else { d.arr.el.clone() } }
+            if d.colon && clen == "" {
+                if source == 0 { fail bad(a, x, "ALLOCATE of deferred-length character needs a type-spec or SOURCE=") }
+                y.el = arr(a, mut g, source)?.el
+            }
+            let st = y.el.clone()
+            let like: Vec<str> = []
+            let from = if source != 0 { source } else { mold }
+            if dims.len() == 0 {
+                if ty_of(a, mut g, from)?.r != d.r { fail bad(a, x, "SOURCE= or MOLD= must have rank ${d.r}") }
+                prep(a, mut g, from)?
+                like = shape(a, mut g, from)?
+            }
+            for j in 0..d.r.to_u64() {
+                let lo = "1"
+                let ext = ""
+                if dims.len() == 0 { ext = like[j].clone() } else {
+                    let q = dims[j]
+                    let hi = q
+                    if a.k(q) == .Range {
+                        if a.kid(q, 0) == 0 || a.kid(q, 1) == 0 || a.kid(q, 2) != 0 { fail bad(a, q, "bad array specification in ALLOCATE") }
+                        lo = int_arg(a, mut g, a.kid(q, 0))?
+                        hi = a.kid(q, 1)
+                    }
+                    let h = int_arg(a, mut g, hi)?
+                    ext = g.pos0(g.add(g.sub(h, lo), "1"))
+                }
+                y.lb.push(lo)
+                y.ext.push(ext.clone())
+                y.st.push(st.clone())
+                st = g.mul(st, ext)
+            }
+            y.base = g.heap(d.ty, st)
+            init_elems(a, mut g, y)?
+            g.set_desc(d.slot, y)
+            if source != 0 {
+                prep(a, mut g, source)?
+                let t = D { ty: d.ty, r: d.r, arr: y }
+                store_all(a, mut g, t, source, .None)?
+            }
+        }
+        put_int(a, mut g, stat, "0")?
+        g.place(after)
+    }
+    if n == 0 { fail bad(a, s, "ALLOCATE needs an object") }
+}
+
+fn deallocate(a: Ast, mut g: Gen, s: u32) fails { Bad } {
+    let stat = named(a, s, "stat", 99)
+    for x in a.rest(s, 0) {
+        if a.k(x) == .Kw { continue }
+        if !is_designator(a, mut g, x)? { fail bad(a, x, "cannot DEALLOCATE this") }
+        let d = des(a, mut g, x)?
+        if !d.alloc && !d.ptr { fail bad(a, x, "deallocate-object must be ALLOCATABLE or a POINTER") }
+        let p = g.op("load ptr, ptr ${d.slot}$DESC")
+        let ok = g.op("icmp ne ptr $p, null")
+        if stat == 0 { g.guard(ok, a.pos(x), "Attempt to DEALLOCATE unallocated '${a.s(x)}'") } else {
+            let r = g.op("select i1 $ok, i64 0, i64 1")
+            put_int(a, mut g, stat, r)?
+        }
+        g.ln("call void @free(ptr $p)")
+        g.zero(d.slot, "${if d.r > 0 { 16 + 24 * d.r } else { 16 }}")
+    }
+}
+
+// ---------------------------------------------------------------- CALL
+
+fn call_stmt(a: Ast, mut g: Gen, e: u32) fails { Bad } {
+    let b = a.kid(e, 0)
+    if a.k(b) == .Name && g.find(a.s(b)) == 0 && (g.externals.get(a.s(b)) ?? 0) == 0 {
+        return intr_call(a, mut g, e, a.s(b))?
+    }
+    let p: u32 = 0
+    let h = head(a, mut g, e)?
+    match h {
+        .Fun(q) | .Bound(q) => p = q
+        _ => fail bad(a, e, "'${a.s(b)}' is not a subroutine")
+    }
+    if g.ret(p).ty.b != .None { fail bad(a, e, "'${a.s(b)}' is a function, not a subroutine") }
+    let r: u32 = 0
+    let lead: u32 = 0
+    if g.procs[p.to_u64()].elemental {
+        for x0 in a.rest(e, 1) {
+            let x = if a.k(x0) == .Kw { a.kid(x0, 0) } else { x0 }
+            let t = ty_of(a, mut g, x)?
+            if t.r > r {
+                r = t.r
+                lead = x
+            }
+        }
+    }
+    if r == 0 {
+        let _ = call(a, mut g, e, p, [])?
+        return
+    }
+    for x0 in a.rest(e, 1) {
+        let x = if a.k(x0) == .Kw { a.kid(x0, 0) } else { x0 }
+        if ty_of(a, mut g, x)?.r > 0 { prep(a, mut g, x)? }
+    }
+    let ext = shape(a, mut g, lead)?
+    let ix = g.open_loops(ext)
+    // Scalar actuals are not in `vals`; evaluate them in place each time.
+    let _ = call(a, mut g, e, p, ix)?
+    g.close_loops(ext.len())
+}
+
+fn intr_call(a: Ast, mut g: Gen, e: u32, f: str) fails { Bad } {
+    match f {
+        "random_number" => {
+            let x = iarg(a, e, 0, "harvest")
+            if x == 0 || !is_designator(a, mut g, x)? || ty_of(a, mut g, x)?.ty.b != .Real { fail bad(a, e, "argument of 'random_number' must be a REAL variable") }
+            let d = des(a, mut g, x)?
+            let ix: Vec<str> = if d.r > 0 { g.open_loops(d.arr.ext) } else { [] }
+            let v = Val { ty: Ty { b: .Real, k: 8 }, v: g.op("call double @frt_random($ST)") }
+            if d.ty.k == 4 {
+                // Truncate to 24 bits first so rounding cannot reach 1.0.
+                let i = g.op("fmul double ${v.v}, 16777216.0")
+                let t = g.op("fptosi double $i to i64")
+                let u = g.op("sitofp i64 $t to double")
+                v.v = g.op("fdiv double $u, 16777216.0")
+            }
+            let w = convert(a, mut g, v, d.ty, x)?
+            g.store(d.ty, if d.r > 0 { g.elem(d.arr, ix) } else { d.addr }, "0", w)
+            g.close_loops(ix.len())
+        }
+        "random_seed" => {
+            for x in a.rest(e, 1) {
+                if a.k(x) != .Kw || a.s(x) != "size" { fail bad(a, x, "only RANDOM_SEED() and SIZE= are supported") }
+                put_int(a, mut g, a.kid(x, 0), "1")?
+            }
+        }
+        "cpu_time" => {
+            let x = iarg(a, e, 0, "time")
+            if x == 0 { fail bad(a, e, "missing argument for 'cpu_time'") }
+            let v = Val { ty: Ty { b: .Real, k: 8 }, v: g.op("call double @frt_cpu()") }
+            let d = des(a, mut g, x)?
+            let w = convert(a, mut g, v, d.ty, x)?
+            g.store(d.ty, d.addr, "0", w)
+        }
+        "system_clock" => {
+            let c = iarg(a, e, 0, "count")
+            let r = iarg(a, e, 1, "count_rate")
+            let m = iarg(a, e, 2, "count_max")
+            // Milliseconds for default integers, nanoseconds when every argument is INTEGER(8).
+            let fine = true
+            for x in [c, r, m] { if x != 0 && ty_of(a, mut g, x)?.ty != INT8 { fine = false } }
+            let t = g.op("call i64 @frt_clock($ST)")
+            if !fine {
+                t = g.op("sdiv i64 $t, 1000000")
+                t = g.op("and i64 $t, 2147483647")
+            }
+            g.f.used = true
+            put_int(a, mut g, c, t)?
+            if r != 0 && ty_of(a, mut g, r)?.ty.b == .Real {
+                let d = des(a, mut g, r)?
+                g.store(d.ty, d.addr, "0", Val { ty: d.ty, v: real_lit(1000.0, d.ty.k) })
+            } else { put_int(a, mut g, r, if fine { "1000000000" } else { "1000" })? }
+            put_int(a, mut g, m, if fine { "9223372036854775807" } else { "2147483647" })?
+        }
+        "get_command_argument" => {
+            let n = g.op("trunc i64 ${int_arg(a, mut g, iarg(a, e, 0, "number"))?} to i32")
+            let x = iarg(a, e, 1, "value")
+            let p = "@nodesc"
+            let l = "0"
+            if x != 0 {
+                let d = des(a, mut g, x)?
+                p = d.addr
+                l = d.len
+            }
+            let r = g.op("call i64 @frt_arg($ST, i32 $n, ptr $p, i64 $l)")
+            let neg = g.op("icmp slt i64 $r, 0")
+            let got = g.op("select i1 $neg, i64 0, i64 $r")
+            put_int(a, mut g, iarg(a, e, 2, "length"), got)?
+            let bad_n = g.op("select i1 $neg, i64 1, i64 0")
+            put_int(a, mut g, iarg(a, e, 3, "status"), bad_n)?
+        }
+        "move_alloc" => {
+            let p = des(a, mut g, iarg(a, e, 0, "from"))?
+            let q = des(a, mut g, iarg(a, e, 1, "to"))?
+            if !p.alloc || !q.alloc || p.ty != q.ty || p.r != q.r { fail bad(a, e, "arguments of 'move_alloc' must be matching ALLOCATABLE variables") }
+            let n = "${if p.r > 0 { 16 + 24 * p.r } else { 16 }}"
+            let o = g.op("load ptr, ptr ${q.slot}$DESC")
+            g.ln("call void @free(ptr $o)")
+            g.memcpy(q.slot, p.slot, n)
+            g.zero(p.slot, n)
+        }
+        "exit" => {
+            let x = iarg(a, e, 0, "status")
+            let v = if x == 0 { "0" } else { int_arg(a, mut g, x)? }
+            g.ln("call void @frt_exit($ST, i64 $v)")
+            g.ln("unreachable")
+            g.f.term = true
+        }
+        "flush" => g.ln("call void @frt_flush($ST)")
+        _ => fail bad(a, e, "subroutine '$f' is not defined")
+    }
+}
+
+// ---------------------------------------------------------------- input and output
+
+fn open_stmt(a: Ast, mut g: Gen, c: u32) fails { Bad } {
+    let status = "117"
+    let action = "0"
+    let position = "0"
+    let nm = "null"
+    let nl = "-1"
+    for x in a.rest(c, 0) {
+        if a.k(x) != .Kw { continue }
+        let v = a.kid(x, 0)
+        let k = a.s(x)
+        match k {
+            "unit" | "newunit" | "iostat" => ()
+            "file" => {
+                let f = ev(a, mut g, v, [])?
+                if f.ty.b != .Chr { fail bad(a, v, "FILE= must be CHARACTER") }
+                nm = f.v
+                nl = f.len
+            }
+            _ => {
+                let .Some(t) = cstr(a, mut g, v)? else { fail bad(a, x, "'$k=' must be a constant string") }
+                let w = std.bytes.Bytes.new()
+                for i in 0..t.len() { w.push_byte(low(t.byte(i))) }
+                let s = trim_end(w.to_str() ?? "")
+                let ok = match k {
+                    "status" => {
+                        status = "${if s.len() > 0 { s.byte(0) } else { 0u8 }}"
+                        s == "old" || s == "new" || s == "replace" || s == "scratch" || s == "unknown"
+                    }
+                    "action" => {
+                        if s == "read" { action = "1" }
+                        s == "read" || s == "write" || s == "readwrite"
+                    }
+                    "position" => {
+                        if s == "append" { position = "97" }
+                        s == "append" || s == "rewind" || s == "asis"
+                    }
+                    "form" => s == "formatted"
+                    "access" => s == "sequential"
+                    _ => false
+                }
+                if !ok { fail bad(a, x, "OPEN option $k='$s' is not supported") }
+            }
+        }
+    }
+    let u = named(a, c, "unit", 0)
+    let nu = named(a, c, "newunit", 99)
+    if u == 0 && nu == 0 { fail bad(a, c, "OPEN needs UNIT= or NEWUNIT=") }
+    let n = if u == 0 { "-1" } else { int_arg(a, mut g, u)? }
+    let st = named(a, c, "iostat", 99)
+    g.f.used = true
+    let r = g.op("call i64 @frt_open($ST, i64 ${pos_line(a.pos(c))}, i64 $n, ptr $nm, i64 $nl, i32 $status, i32 $action, i32 $position, i32 ${if st != 0 { "1" } else { "0" }})")
+    put_int(a, mut g, nu, r)?
+    if st != 0 {
+        let q = g.op("call i32 @frt_iostat($ST)")
+        let w = g.op("sext i32 $q to i64")
+        put_int(a, mut g, st, w)?
+    }
+}
+
+fn transfer(a: Ast, mut g: Gen, s: u32, reading: bool, ctl: u32, fmt0: u32, opts: Vec<u32>, items: Vec<u32>) fails { Bad } {
+    let fmt = fmt0
+    let unit: u32 = 0
+    let adv = "1"
+    let labels: Vec<(str, u32)> = []
+    if ctl != 0 {
+        unit = named(a, ctl, "unit", 0)
+        fmt = named(a, ctl, "fmt", 1)
+        for x in opts {
+            if a.k(x) != .Kw { continue }
+            let k = a.s(x)
+            match k {
+                "unit" | "fmt" | "iostat" | "iomsg" => ()
+                "advance" => {
+                    let .Some(t) = cstr(a, mut g, a.kid(x, 0))? else { fail bad(a, x, "ADVANCE= must be a constant") }
+                    if reading { fail bad(a, x, "non-advancing input is not supported") }
+                    if t.starts_with("n") || t.starts_with("N") { adv = "0" }
+                }
+                "end" | "err" => labels.push((k.clone(), a.kid(x, 0)))
+                _ => fail bad(a, x, "I/O option '$k=' is not supported")
+            }
+        }
+        if unit == 0 { fail bad(a, s, "missing unit in I/O statement") }
+    }
+    if fmt == 0 { fail bad(a, s, "unformatted I/O is not supported (add a format or *)") }
+    let stat = if ctl != 0 { named(a, ctl, "iostat", 99) } else { 0 }
+    let want = if stat != 0 || labels.len() > 0 { "1" } else { "0" }
+    let rd = if reading { "1" } else { "0" }
+    let fp = "null"
+    let fl = "0"
+    if a.k(fmt) == .Int {
+        let l = find_format(a, g.procs[g.f.proc.to_u64()].node, a.s(fmt))
+        if l == 0 { fail bad(a, fmt, "FORMAT label ${a.s(fmt)} is not defined") }
+        let (p, n) = g.text(a.s(l))
+        fp = p
+        fl = "$n"
+    } else if a.k(fmt) != .Star {
+        let v = ev(a, mut g, fmt, [])?
+        if v.ty.b != .Chr { fail bad(a, fmt, "a format must be CHARACTER") }
+        if cstr(a, mut g, fmt)? is .Some(t) && !t.trim().starts_with("(") { fail bad(a, fmt, "missing initial left parenthesis in format") }
+        fp = v.v
+        fl = v.len
+    }
+    let line = pos_line(a.pos(s))
+    if unit != 0 && a.k(unit) != .Star && ty_of(a, mut g, unit)?.ty.b == .Chr {
+        let t = ty_of(a, mut g, unit)?
+        if !is_designator(a, mut g, unit)? && !reading { fail bad(a, unit, "internal unit must be a variable") }
+        if t.r > 0 {
+            let x = arr(a, mut g, unit)?
+            if !contiguous(a, g, unit) { fail bad(a, unit, "internal unit must be contiguous") }
+            g.ln("call void @frt_begin_str($ST, i64 $line, i32 $rd, ptr ${x.base}, i64 ${x.el}, i64 ${product(mut g, x)}, ptr $fp, i64 $fl, i32 $want)")
+        } else {
+            let v = ev(a, mut g, unit, [])?
+            g.ln("call void @frt_begin_str($ST, i64 $line, i32 $rd, ptr ${v.v}, i64 ${v.len}, i64 1, ptr $fp, i64 $fl, i32 $want)")
+        }
+    } else {
+        let u = if reading { "5" } else { "6" }
+        if unit != 0 && a.k(unit) != .Star { u = int_arg(a, mut g, unit)? }
+        g.ln("call void @frt_begin($ST, i64 $line, i32 $rd, i64 $u, ptr $fp, i64 $fl, i32 $adv, i32 $want)")
+    }
+    for j in 1..items.len() { io_item(a, mut g, items[j], reading)? }
+    let r = g.op("call i32 @frt_end($ST, i32 $rd)")
+    let wide = g.op("sext i32 $r to i64")
+    put_int(a, mut g, stat, wide)?
+    let msg = if ctl != 0 { named(a, ctl, "iomsg", 99) } else { 0 }
+    if msg != 0 {
+        let y = g.lab("im")
+        let n = g.lab("in")
+        g.cbr(g.op("icmp ne i32 $r, 0"), y, n)
+        g.place(y)
+        let d = des(a, mut g, msg)?
+        let (p, l) = g.text("I/O error")
+        g.store(CHR, d.addr, d.len, Val { ty: CHR, v: p, len: "$l" })
+        g.place(n)
+    }
+    for l in labels {
+        if !has_label(a, g.procs[g.f.proc.to_u64()].node, a.s(l.1)) { fail bad(a, l.1, "label ${a.s(l.1)} is not defined") }
+        let c = g.op("icmp ${if l.0 == "end" { "eq" } else { "sgt" }} i32 $r, ${if l.0 == "end" { "-1" } else { "0" }}")
+        let n = g.lab("io")
+        let hop = g.lab("hop")
+        g.cbr(c, hop, n)
+        g.place(hop)
+        g.br("user.${a.s(l.1)}")
+        g.place(n)
+    }
+}
+
+fn io_item(a: Ast, mut g: Gen, x: u32, reading: bool) fails { Bad } {
+    if a.k(x) == .ImpDo {
+        let v = a.kid(x, 0)
+        let t = ty_of(a, mut g, v)?
+        if t.ty.b != .Int || t.r != 0 { fail bad(a, v, "implied DO variable must be a scalar INTEGER") }
+        let ad = des(a, mut g, v)?.addr
+        let l = do_open(a, mut g, ad, t.ty, a.kid(x, 1), a.kid(x, 2), a.kid(x, 3))?
+        for y in a.rest(x, 4) { io_item(a, mut g, y, reading)? }
+        do_close(mut g, l)
+        return
+    }
+    let t = ty_of(a, mut g, x)?
+    if t.ty.b == .Proc || t.ty.b == .None { fail bad(a, x, "a procedure cannot appear in an I/O list") }
+    if reading {
+        check_target(a, mut g, x)?
+        let d = des(a, mut g, x)?
+        if d.r == 0 { return get_value(a, mut g, x, d.ty, d.addr, d.len)? }
+        let ix = g.open_loops(d.arr.ext)
+        let p = g.elem(d.arr, ix)
+        get_value(a, mut g, x, d.ty, p, d.arr.el)?
+        g.close_loops(ix.len())
+        return
+    }
+    if t.r == 0 {
+        let v = ev(a, mut g, x, [])?
+        return put_value(a, mut g, x, v)?
+    }
+    prep(a, mut g, x)?
+    let ext = shape(a, mut g, x)?
+    let ix = g.open_loops(ext)
+    let v = ev(a, mut g, x, ix)?
+    put_value(a, mut g, x, v)?
+    g.close_loops(ext.len())
+}
+
+fn put_value(a: Ast, mut g: Gen, x: u32, v: Val) fails { Bad } {
+    let k = v.ty.k
+    match v.ty.b {
+        .Int => g.ln("call void @frt_wint($ST, i64 ${g.i64_of(v)}, i32 $k)")
+        .Real => {
+            let w = convert(a, mut g, v, Ty { b: .Real, k: 8 }, x)?.v
+            g.ln("call void @frt_wreal($ST, double $w, i32 $k)")
+        }
+        .Cpx => {
+            let w = convert(a, mut g, v, Ty { b: .Cpx, k: 8 }, x)?.v
+            let re = g.op("extractvalue {double, double} $w, 0")
+            let im = g.op("extractvalue {double, double} $w, 1")
+            g.ln("call void @frt_wcplx($ST, double $re, double $im, i32 $k)")
+        }
+        .Log => {
+            let z = g.op("zext i1 ${v.v} to i32")
+            g.ln("call void @frt_wlog($ST, i32 $z)")
+        }
+        .Chr => g.ln("call void @frt_wstr($ST, ptr ${v.v}, i64 ${v.len})")
+        .Der => {
+            let dt = g.types[v.ty.d.to_u64()].clone()
+            for f in dt.fields {
+                if f.alloc || f.ptr { fail bad(a, x, "a type with allocatable or pointer components cannot appear in an I/O list") }
+                if dt.parent != 0 && f.name == g.types[dt.parent.to_u64()].name { continue }
+                let p = g.gep(v.v, "${f.off}")
+                let y = field_arr(g, f, p)
+                let ix = g.open_loops(y.ext)
+                let w = g.load(f.ty, g.elem(y, ix), "${f.len}")
+                put_value(a, mut g, x, w)?
+                g.close_loops(y.ext.len())
+            }
+        }
+        _ => fail bad(a, x, "this value cannot appear in an I/O list")
+    }
+}
+fn get_value(a: Ast, mut g: Gen, x: u32, t: Ty, p: str, len: str) fails { Bad } {
+    match t.b {
+        .Int => g.ln("call void @frt_rint($ST, ptr $p, i32 ${t.k})")
+        .Real => g.ln("call void @frt_rreal($ST, ptr $p, i32 ${t.k})")
+        .Log => g.ln("call void @frt_rlog($ST, ptr $p, i32 ${t.k})")
+        .Chr => g.ln("call void @frt_rstr($ST, ptr $p, i64 $len)")
+        _ => fail bad(a, x, "reading ${g.ty_name(t)} values is not supported")
+    }
+}

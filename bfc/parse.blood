@@ -1,0 +1,1267 @@
+/// Recursive-descent parser. The AST is an arena of `Node`s; child links are indexes and 0 means absent.
+namespace bfc
+
+@derive(Copy, Eq)
+pub enum K {
+    Nil
+    // Expressions
+    Int, Real, Str, Log, Cplx, Name, Un, Bin, Par
+    Call    // base, args...
+    Comp    // base; s = component
+    Range   // lo, hi, step
+    Kw      // value; s = keyword
+    Arr     // type spec, items...
+    ImpDo   // var, lo, hi, step, items...
+    Star
+    // Statements
+    Block, Assign, PtrAssign, CallS
+    If      // cond, then, else
+    Do      // var, lo, hi, step, body; s = construct name
+    While   // cond, body
+    Conc    // ImpDo headers..., mask, body
+    Select  // expr, cases...
+    Case    // body, items...; s = "default" when it is
+    Exit, Cycle, Return, Goto, Label, Continue
+    Stop    // code; s = stop | error
+    Print   // format, items...
+    Write, Read // control list, items...
+    Open, Close, Rewind
+    List
+    Alloc, Dealloc, Nullify
+    Where   // mask, body, else
+    Assoc   // List of Kw, body
+    // Declarations
+    Decl    // type spec, attributes, entities...
+    Spec    // kind, len; s = integer | real | ... | type
+    Attr    // argument; s = attribute
+    Dims    // Dim...
+    Dim     // lo, hi; s = "" explicit | ":" deferred or assumed shape | "*" assumed size
+    Entity  // dims, len, init; s = name
+    TypeDef // attributes, components, bindings
+    Bind    // s = name, first child Name = implementation
+    Use     // List of Kw/Name; s = module, s of List = "only"
+    Implicit // s = none
+    Iface   // bodies...; s = generic name
+    ModProc // Name...
+    Data    // List objects, List values, ...
+    AttrStmt // Attr, Entity...
+    // Program units: List args, result Name, type spec, decls, body, contains, List prefixes
+    Program, Module, Sub, Func
+}
+
+pub struct Node {
+    k: K
+    s: str
+    kids: Vec<u32>
+    pos: u64
+}
+
+pub struct Ast { n: Vec<Node> }
+
+pub fn Ast.kid(a: Ast, e: u32, i: u64) -> u32 {
+    let ks = a.n[e.to_u64()].kids.view_of()
+    if i < ks.len() { ks[i] } else { 0 }
+}
+pub fn Ast.k(a: Ast, e: u32) -> K { a.n[e.to_u64()].k }
+pub fn Ast.s(a: Ast, e: u32) -> str { a.n[e.to_u64()].s.clone() }
+pub fn Ast.pos(a: Ast, e: u32) -> u64 { a.n[e.to_u64()].pos }
+/// Children from index `from` on.
+pub fn Ast.rest(a: Ast, e: u32, from: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in from..a.n[e.to_u64()].kids.len() { out.push(a.n[e.to_u64()].kids[i]) }
+    out
+}
+
+pub struct P {
+    toks: Vec<Tok>
+    i: u64
+    n: Vec<Node>
+}
+
+fn P.is(p: P, s: str) -> bool { p.toks[p.i].s == s && p.toks[p.i].t != .Str }
+fn P.is_at(p: P, d: u64, s: str) -> bool {
+    let j = p.i + d
+    j < p.toks.len() && p.toks[j].s == s && p.toks[j].t != .Str
+}
+fn P.t(p: P) -> T { p.toks[p.i].t }
+fn P.tok(p: P) -> str { p.toks[p.i].s.clone() }
+fn P.here(p: P) -> u64 { p.toks[p.i].pos }
+fn P.adv(mut p: P) { if p.toks[p.i].t != .Eof { p.i += 1 } }
+fn P.take(mut p: P, s: str) -> bool {
+    if p.is(s) {
+        p.adv()
+        true
+    } else { false }
+}
+fn P.want(mut p: P, s: str) fails { Bad } {
+    if !p.take(s) { fail Bad { pos: p.here(), msg: "expected '$s' but found '${p.tok()}'" } }
+}
+fn P.name(mut p: P) -> str fails { Bad } {
+    if p.t() != .Name { fail Bad { pos: p.here(), msg: "expected a name but found '${p.tok()}'" } }
+    let s = p.tok()
+    p.adv()
+    s
+}
+fn P.eol(mut p: P) fails { Bad } {
+    if p.t() == .Eof { return }
+    if p.t() != .Eol { fail Bad { pos: p.here(), msg: "unexpected '${p.tok()}' at end of statement" } }
+    while p.t() == .Eol { p.adv() }
+}
+fn P.mk(mut p: P, k: K, s: str, kids: Vec<u32>, pos: u64) -> u32 {
+    p.n.push(Node { k, s: s.clone(), kids: kids.clone(), pos })
+    (p.n.len() - 1).to_u32()
+}
+/// Index of the token after the parenthesis group opening at `i`.
+fn P.skip_group(p: P, start: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < p.toks.len() && p.toks[i].t != .Eol {
+        if p.toks[i].t == .Op {
+            let s = p.toks[i].s.clone()
+            if s == "(" || s == "[" { depth += 1 }
+            if s == ")" || s == "]" {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+// ---------------------------------------------------------------- expressions
+
+fn prec(op: str) -> u64 {
+    match op {
+        ".eqv." => 1, ".neqv." => 1, ".or." => 2, ".and." => 3,
+        "==" => 5, "/=" => 5, "<" => 5, "<=" => 5, ">" => 5, ">=" => 5,
+        "//" => 6, "+" => 7, "-" => 7, "*" => 8, "/" => 8, "**" => 10,
+        _ => 0
+    }
+}
+
+fn P.expr(mut p: P) -> u32 fails { Bad } { p.binary(1)? }
+
+fn P.binary(mut p: P, min: u64) -> u32 fails { Bad } {
+    let pos = p.here()
+    let l: u32 = 0
+    if p.is(".not.") {
+        p.adv()
+        let e = p.binary(4)?
+        l = p.mk(.Un, ".not.", [e], pos)
+    } else if p.is("-") || p.is("+") {
+        if min > 7 { fail Bad { pos, msg: "unary operator following arithmetic operator (use parentheses)" } }
+        let op = p.tok()
+        p.adv()
+        let e = p.binary(8)?
+        l = p.mk(.Un, op, [e], pos)
+    } else {
+        l = p.primary()?
+    }
+    while p.t() == .Op {
+        let op = p.tok()
+        let q = prec(op)
+        if q == 0 {
+            if op.starts_with(".") && op.len() > 2 { fail Bad { pos: p.here(), msg: "unsupported operator '$op'" } }
+            break
+        }
+        if q < min { break }
+        let at = p.here()
+        p.adv()
+        // ** is right-associative; relational operators do not chain.
+        let r = p.binary(if q == 10 { 10 } else { q + 1 })?
+        l = p.mk(.Bin, op, [l, r], at)
+        if q == 5 && prec(p.tok()) == 5 && p.t() == .Op { fail Bad { pos: p.here(), msg: "relational operators cannot be chained" } }
+    }
+    l
+}
+
+/// Whether the group at the current "(" is an implied-do: contains `, name =` at depth one.
+fn P.is_impdo(p: P) -> bool {
+    let end = p.skip_group(p.i)
+    let depth: u64 = 0
+    for j in p.i..end {
+        if p.toks[j].t == .Op {
+            let s = p.toks[j].s.clone()
+            if s == "(" || s == "[" { depth += 1 }
+            if s == ")" || s == "]" { depth -= 1 }
+            if s == "=" && depth == 1 && p.toks[j - 1].t == .Name && p.toks[j - 2].s == "," { return true }
+        }
+    }
+    false
+}
+
+/// An I/O, array-constructor or DATA item: an expression or an implied-do.
+fn P.item(mut p: P) -> u32 fails { Bad } {
+    if !(p.is("(") && p.is_impdo()) { return p.expr()? }
+    let pos = p.here()
+    p.adv()
+    let items: Vec<u32> = []
+    while !(p.t() == .Name && p.is_at(1, "=")) {
+        items.push(p.item()?)
+        p.want(",")?
+    }
+    let kids = p.do_header()?
+    p.want(")")?
+    for x in items { kids.push(x) }
+    p.mk(.ImpDo, "", kids, pos)
+}
+
+/// `var = lo, hi[, step]`
+fn P.do_header(mut p: P) -> Vec<u32> fails { Bad } {
+    let at = p.here()
+    let nm = p.name()?
+    let v = p.mk(.Name, nm, [], at)
+    p.want("=")?
+    let lo = p.expr()?
+    p.want(",")?
+    let hi = p.expr()?
+    let st: u32 = 0
+    if p.take(",") { st = p.expr()? }
+    [v, lo, hi, st]
+}
+
+fn P.primary(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    let s = p.tok()
+    match p.t() {
+        .Int => { p.adv(); return p.mk(.Int, s, [], pos) }
+        .Real => { p.adv(); return p.mk(.Real, s, [], pos) }
+        .Str => { p.adv(); return p.mk(.Str, s, [], pos) }
+        .Name => {
+            p.adv()
+            let e = p.mk(.Name, s, [], pos)
+            return p.postfix(e)?
+        }
+        .Op => {
+            if s == ".true." || s == ".false." { p.adv(); return p.mk(.Log, s, [], pos) }
+            if s == "(" {
+                p.adv()
+                let e = p.expr()?
+                if p.take(",") {
+                    let im = p.expr()?
+                    p.want(")")?
+                    return p.mk(.Cplx, "", [e, im], pos)
+                }
+                p.want(")")?
+                return p.mk(.Par, "", [e], pos)
+            }
+            if s == "[" {
+                p.adv()
+                let kids: Vec<u32> = [0]
+                let save = p.i
+                if p.is_type_spec() {
+                    let ts = p.type_spec()?
+                    if p.take("::") { kids[0] = ts } else { p.i = save }
+                }
+                while !p.is("]") {
+                    kids.push(p.item()?)
+                    if !p.take(",") { break }
+                }
+                p.want("]")?
+                if kids.len() == 1 && kids[0] == 0 { fail Bad { pos, msg: "empty array constructor without type is not allowed" } }
+                return p.mk(.Arr, "", kids, pos)
+            }
+        }
+        _ => ()
+    }
+    fail Bad { pos, msg: "expected an expression but found '$s'" }
+}
+
+fn P.postfix(mut p: P, base: u32) -> u32 fails { Bad } {
+    let e = base
+    loop {
+        let pos = p.n[e.to_u64()].pos
+        if p.is("(") {
+            let kids: Vec<u32> = [e]
+            let args = p.args()?
+            for x in args { kids.push(x) }
+            e = p.mk(.Call, "", kids, pos)
+        } else if p.is("%") {
+            p.adv()
+            let nm = p.name()?
+            e = p.mk(.Comp, nm, [e], pos)
+        } else { break }
+    }
+    e
+}
+
+fn P.args(mut p: P) -> Vec<u32> fails { Bad } {
+    let out: Vec<u32> = []
+    p.want("(")?
+    if p.take(")") { return out }
+    loop {
+        let pos = p.here()
+        if p.t() == .Name && p.is_at(1, "=") {
+            let nm = p.name()?
+            p.adv()
+            let v = if p.is("*") { p.star() } else { p.expr()? }
+            out.push(p.mk(.Kw, nm, [v], pos))
+        } else if p.is("*") {
+            out.push(p.star())
+        } else {
+            let lo: u32 = 0
+            if !p.is(":") && !p.is("::") { lo = p.expr()? }
+            if p.is(":") || p.is("::") {
+                let hi: u32 = 0
+                let st: u32 = 0
+                if p.take("::") {
+                    st = p.expr()?
+                } else {
+                    p.adv()
+                    if !p.is(",") && !p.is(")") && !p.is(":") { hi = p.expr()? }
+                    if p.take(":") { st = p.expr()? }
+                }
+                out.push(p.mk(.Range, "", [lo, hi, st], pos))
+            } else {
+                out.push(lo)
+            }
+        }
+        if !p.take(",") { break }
+    }
+    p.want(")")?
+    out
+}
+fn P.star(mut p: P) -> u32 {
+    let pos = p.here()
+    p.adv()
+    p.mk(.Star, "*", [], pos)
+}
+
+// ---------------------------------------------------------------- declarations
+
+fn is_type_word(s: str) -> bool {
+    match s {
+        "integer" => true, "real" => true, "logical" => true, "character" => true, "complex" => true,
+        "double" => true, "doubleprecision" => true, "type" => true, "class" => true,
+        _ => false
+    }
+}
+fn P.is_type_spec(p: P) -> bool {
+    if p.t() != .Name || !is_type_word(p.toks[p.i].s) || p.is_at(1, "=") { return false }
+    if p.is("type") || p.is("class") { return p.is_at(1, "(") }
+    if p.is("double") { return p.is_at(1, "precision") }
+    true
+}
+
+fn P.type_spec(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    let s = p.name()?
+    if s == "double" || s == "doubleprecision" {
+        if s == "double" { p.adv() }
+        let k = p.mk(.Int, "8", [], pos)
+        return p.mk(.Spec, "real", [k, 0], pos)
+    }
+    if s == "type" || s == "class" {
+        p.want("(")?
+        let at = p.here()
+        if p.is("*") { fail Bad { pos: at, msg: "unlimited polymorphic CLASS(*) is not supported" } }
+        let nm = p.name()?
+        p.want(")")?
+        if is_type_word(nm) { return p.mk(.Spec, nm, [0, 0], pos) }
+        let r = p.mk(.Name, nm, [], at)
+        return p.mk(.Spec, s, [r, 0], pos)
+    }
+    let kind: u32 = 0
+    let len: u32 = 0
+    if p.take("*") {
+        if s == "character" {
+            if p.take("(") {
+                len = if p.is("*") || p.is(":") { p.star() } else { p.expr()? }
+                p.want(")")?
+            } else { len = p.primary()? }
+        } else {
+            kind = p.primary()?
+            if s == "complex" {
+                let half = if p.n[kind.to_u64()].s == "16" { "8" } else { "4" }
+                kind = p.mk(.Int, half, [], pos)
+            }
+        }
+    } else if p.is("(") {
+        p.adv()
+        let first = true
+        loop {
+            let kw = if s == "character" && first { "len" } else { "kind" }
+            if p.t() == .Name && p.is_at(1, "=") {
+                kw = p.name()?
+                p.adv()
+            }
+            let at = p.here()
+            let v: u32 = 0
+            if p.is("*") {
+                v = p.star()
+            } else if p.is(":") {
+                p.adv()
+                v = p.mk(.Star, ":", [], at)
+            } else {
+                v = p.expr()?
+            }
+            if kw == "len" { len = v } else if kw == "kind" { kind = v } else { fail Bad { pos: at, msg: "unknown type parameter '$kw'" } }
+            first = false
+            if !p.take(",") { break }
+        }
+        p.want(")")?
+    }
+    p.mk(.Spec, s, [kind, len], pos)
+}
+
+fn P.dims(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    p.want("(")?
+    let ds: Vec<u32> = []
+    loop {
+        let at = p.here()
+        if p.take(":") {
+            ds.push(p.mk(.Dim, ":", [0, 0], at))
+        } else if p.take("*") {
+            ds.push(p.mk(.Dim, "*", [0, 0], at))
+        } else {
+            let e = p.expr()?
+            if p.take(":") {
+                if p.take("*") {
+                    ds.push(p.mk(.Dim, "*", [e, 0], at))
+                } else if p.is(",") || p.is(")") {
+                    ds.push(p.mk(.Dim, ":", [e, 0], at))
+                } else {
+                    let hi = p.expr()?
+                    ds.push(p.mk(.Dim, "", [e, hi], at))
+                }
+            } else {
+                ds.push(p.mk(.Dim, "", [0, e], at))
+            }
+        }
+        if !p.take(",") { break }
+    }
+    p.want(")")?
+    p.mk(.Dims, "", ds, pos)
+}
+
+fn P.entity(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    let nm = p.name()?
+    let dims: u32 = 0
+    let len: u32 = 0
+    let init: u32 = 0
+    if p.is("(") { dims = p.dims()? }
+    if p.take("*") {
+        if p.take("(") {
+            len = if p.is("*") { p.star() } else { p.expr()? }
+            p.want(")")?
+        } else { len = p.primary()? }
+    }
+    if p.take("=") || p.take("=>") { init = p.expr()? }
+    p.mk(.Entity, nm, [dims, len, init], pos)
+}
+
+fn P.attr(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    let s = p.name()?
+    match s {
+        "dimension" => {
+            let d = p.dims()?
+            p.mk(.Attr, s, [d], pos)
+        }
+        "intent" => {
+            p.want("(")?
+            let w = p.name()?
+            if w == "in" && p.take("out") { w = "inout" }
+            if w != "in" && w != "out" && w != "inout" { fail Bad { pos, msg: "bad INTENT specification" } }
+            p.want(")")?
+            p.mk(.Attr, "intent($w)", [], pos)
+        }
+        "extends" => {
+            p.want("(")?
+            let at = p.here()
+            let w = p.name()?
+            p.want(")")?
+            let r = p.mk(.Name, w, [], at)
+            p.mk(.Attr, s, [r], pos)
+        }
+        "parameter" | "allocatable" | "pointer" | "target" | "optional" | "save" | "value" | "public" | "private"
+            | "external" | "intrinsic" | "contiguous" | "volatile" | "protected" | "abstract" | "nopass" | "pass" | "sequence" => {
+            if p.is("(") && s == "pass" { p.i = p.skip_group(p.i) }
+            p.mk(.Attr, s, [], pos)
+        }
+        _ => fail Bad { pos, msg: "unsupported attribute '$s'" }
+    }
+}
+
+fn P.decl(mut p: P, move spec: u32, pos: u64) -> u32 fails { Bad } {
+    let attrs: Vec<u32> = []
+    while p.take(",") { attrs.push(p.attr()?) }
+    let had = attrs.len() > 0
+    let at = p.mk(.List, "", attrs, pos)
+    if had { p.want("::")? } else { let _ = p.take("::") }
+    let kids: Vec<u32> = [spec, at]
+    loop {
+        kids.push(p.entity()?)
+        if !p.take(",") { break }
+    }
+    p.eol()?
+    p.mk(.Decl, "", kids, pos)
+}
+
+/// `procedure(iface)[, attrs] :: names` becomes a declaration with a "procedure" spec.
+fn P.proc_decl(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    p.adv()
+    p.want("(")?
+    let at = p.here()
+    let nm = p.name()?
+    p.want(")")?
+    let r = p.mk(.Name, nm, [], at)
+    let spec = p.mk(.Spec, "procedure", [r, 0], pos)
+    p.decl(spec, pos)?
+}
+
+fn P.end_of(mut p: P, what: str, name: str) fails { Bad } {
+    let pos = p.here()
+    if p.t() == .Eof { fail Bad { pos, msg: "unexpected end of file: missing 'end $what'" } }
+    if p.is("end$what") {
+        p.adv()
+    } else if p.is("end") {
+        p.adv()
+        if p.t() == .Name {
+            if !p.is(what) { fail Bad { pos, msg: "expected 'end $what' but found 'end ${p.tok()}'" } }
+            p.adv()
+        }
+    } else {
+        fail Bad { pos, msg: "expected 'end $what' but found '${p.tok()}'" }
+    }
+    if p.t() == .Name {
+        if name == "" || !p.is(name) { fail Bad { pos: p.here(), msg: "expected label '$name' for 'end $what' but found '${p.tok()}'" } }
+        p.adv()
+    }
+    p.eol()?
+}
+
+fn P.type_def(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    p.adv()
+    let attrs: Vec<u32> = []
+    while p.take(",") { attrs.push(p.attr()?) }
+    let _ = p.take("::")
+    let nm = p.name()?
+    p.eol()?
+    let comps: Vec<u32> = []
+    let binds: Vec<u32> = []
+    while !p.is("end") && !p.is("endtype") && !p.is("contains") {
+        let at = p.here()
+        if p.is("private") || p.is("sequence") || p.is("public") {
+            p.adv()
+            p.eol()?
+        } else if p.is_type_spec() {
+            let ts = p.type_spec()?
+            comps.push(p.decl(ts, at)?)
+        } else {
+            fail Bad { pos: at, msg: "unexpected '${p.tok()}' in derived type definition" }
+        }
+    }
+    if p.take("contains") {
+        p.eol()?
+        while !p.is("end") && !p.is("endtype") {
+            let at = p.here()
+            if p.is("private") { p.adv(); p.eol()?; continue }
+            if !p.is("procedure") { fail Bad { pos: at, msg: "unsupported type-bound '${p.tok()}'" } }
+            p.adv()
+            if p.is("(") { fail Bad { pos: at, msg: "deferred type-bound procedures are not supported" } }
+            let nopass = ""
+            while p.take(",") {
+                let a = p.attr()?
+                if p.n[a.to_u64()].s == "nopass" { nopass = "nopass" }
+            }
+            let _ = p.take("::")
+            loop {
+                let b = p.name()?
+                let impl_name = b.clone()
+                if p.take("=>") { impl_name = p.name()? }
+                let r = p.mk(.Name, impl_name, [], at)
+                let np = p.mk(.Nil, nopass, [], at)
+                binds.push(p.mk(.Bind, b, [r, np], at))
+                if !p.take(",") { break }
+            }
+            p.eol()?
+        }
+    }
+    p.end_of("type", nm)?
+    let a = p.mk(.List, "", attrs, pos)
+    let c = p.mk(.List, "", comps, pos)
+    let b = p.mk(.List, "", binds, pos)
+    p.mk(.TypeDef, nm, [a, c, b], pos)
+}
+
+fn P.use_stmt(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    p.adv()
+    if p.take(",") {
+        p.adv()
+        p.want("::")?
+    } else { let _ = p.take("::") }
+    let nm = p.name()?
+    let items: Vec<u32> = []
+    let only = ""
+    if p.take(",") {
+        if p.take("only") {
+            only = "only"
+            p.want(":")?
+        }
+        while p.t() != .Eol {
+            let at = p.here()
+            if p.is("operator") || p.is("assignment") { fail Bad { pos: at, msg: "defined operators are not supported" } }
+            let a = p.name()?
+            let b = a.clone()
+            if p.take("=>") { b = p.name()? }
+            let r = p.mk(.Name, b, [], at)
+            items.push(p.mk(.Kw, a, [r], at))
+            if !p.take(",") { break }
+        }
+    }
+    p.eol()?
+    let l = p.mk(.List, only, items, pos)
+    p.mk(.Use, nm, [l], pos)
+}
+
+fn P.interface(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    if p.take("abstract") { }
+    p.adv()
+    let nm = ""
+    if p.t() == .Name {
+        nm = p.name()?
+        if nm == "operator" || nm == "assignment" { fail Bad { pos, msg: "defined operators are not supported" } }
+    }
+    p.eol()?
+    let kids: Vec<u32> = []
+    while !p.is("end") && !p.is("endinterface") {
+        let at = p.here()
+        if p.t() == .Eof { fail Bad { pos: at, msg: "unexpected end of file: missing 'end interface'" } }
+        if (p.is("module") && p.is_at(1, "procedure")) || p.is("procedure") {
+            let _ = p.take("module")
+            p.adv()
+            let _ = p.take("::")
+            let ns: Vec<u32> = []
+            loop {
+                let q = p.here()
+                let x = p.name()?
+                ns.push(p.mk(.Name, x, [], q))
+                if !p.take(",") { break }
+            }
+            p.eol()?
+            kids.push(p.mk(.ModProc, "", ns, at))
+        } else {
+            kids.push(p.unit()?)
+        }
+    }
+    p.end_of("interface", nm)?
+    p.mk(.Iface, nm, kids, pos)
+}
+
+/// `integer :: x`-style statement at the cursor, or 0 when the executable part starts here.
+fn P.decl_stmt(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    if p.t() != .Name || p.is_assignment() { return 0 }
+    if p.is_type_spec() && !p.is_function() {
+        let ts = p.type_spec()?
+        return p.decl(ts, pos)?
+    }
+    let s = p.tok()
+    match s {
+        "type" => p.type_def()?
+        "use" => p.use_stmt()?
+        "interface" => p.interface()?
+        "abstract" => p.interface()?
+        "procedure" => p.proc_decl()?
+        "implicit" => {
+            p.adv()
+            if !p.take("none") { fail Bad { pos, msg: "only IMPLICIT NONE is supported" } }
+            if p.is("(") { p.i = p.skip_group(p.i) }
+            p.eol()?
+            p.mk(.Implicit, "none", [], pos)
+        }
+        "parameter" => {
+            p.adv()
+            p.want("(")?
+            let kids: Vec<u32> = [p.mk(.Attr, "parameter", [], pos)]
+            loop {
+                kids.push(p.entity()?)
+                if !p.take(",") { break }
+            }
+            p.want(")")?
+            p.eol()?
+            p.mk(.AttrStmt, "", kids, pos)
+        }
+        "data" => {
+            p.adv()
+            let kids: Vec<u32> = []
+            loop {
+                let objs: Vec<u32> = []
+                loop {
+                    objs.push(if p.is("(") { p.item()? } else { p.primary()? })
+                    if !p.take(",") { break }
+                }
+                p.want("/")?
+                let vals: Vec<u32> = []
+                loop {
+                    let at = p.here()
+                    let v = p.binary(9)?
+                    if p.take("*") {
+                        let w = p.data_value()?
+                        v = p.mk(.Bin, "repeat", [v, w], at)
+                    }
+                    vals.push(v)
+                    if !p.take(",") { break }
+                }
+                p.want("/")?
+                kids.push(p.mk(.List, "", objs, pos))
+                kids.push(p.mk(.List, "", vals, pos))
+                let _ = p.take(",")
+                if p.t() == .Eol { break }
+            }
+            p.eol()?
+            p.mk(.Data, "", kids, pos)
+        }
+        "dimension" | "allocatable" | "pointer" | "target" | "optional" | "save" | "public" | "private" | "external"
+            | "intrinsic" | "intent" | "volatile" | "protected" => {
+            let a: u32 = 0
+            if s == "dimension" {
+                p.adv()
+                a = p.mk(.Attr, s, [0], pos)
+            } else { a = p.attr()? }
+            let _ = p.take("::")
+            let kids: Vec<u32> = [a]
+            while p.t() != .Eol {
+                kids.push(p.entity()?)
+                if !p.take(",") { break }
+            }
+            p.eol()?
+            p.mk(.AttrStmt, "", kids, pos)
+        }
+        "import" => {
+            while p.t() != .Eol { p.adv() }
+            p.eol()?
+            p.mk(.Nil, "", [], pos)
+        }
+        "common" | "equivalence" | "namelist" | "enum" | "include" | "entry" => fail Bad { pos, msg: "'$s' is not supported" }
+        _ => 0
+    }
+}
+fn P.data_value(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    if p.is("-") || p.is("+") {
+        let op = p.tok()
+        p.adv()
+        let e = p.primary()?
+        return p.mk(.Un, op, [e], pos)
+    }
+    p.primary()?
+}
+
+// ---------------------------------------------------------------- program units
+
+/// Whether a FUNCTION or SUBROUTINE statement starts here, allowing prefixes and a type.
+fn P.is_function(p: P) -> bool {
+    let j = p.i
+    while j < p.toks.len() && p.toks[j].t == .Name {
+        let s = p.toks[j].s.clone()
+        if s == "function" || s == "subroutine" { return p.toks[j + 1].t == .Name && p.toks[p.i].s != "end" }
+        if s == "pure" || s == "elemental" || s == "recursive" || s == "impure" || s == "module" || is_type_word(s) || s == "precision" {
+            j += 1
+            if j < p.toks.len() && p.toks[j].s == "(" && p.toks[j].t == .Op { j = p.skip_group(j) }
+            else if j < p.toks.len() && p.toks[j].s == "*" { j += 2 }
+        } else { return false }
+    }
+    false
+}
+
+fn P.unit(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    if p.is("module") && !p.is_function() {
+        p.adv()
+        let nm = p.name()?
+        p.eol()?
+        return p.unit_rest(.Module, "module", nm, [], pos)?
+    }
+    if p.is("submodule") || (p.is("block") && p.is_at(1, "data")) { fail Bad { pos, msg: "'${p.tok()}' program units are not supported" } }
+    if p.is_function() {
+        let pre: Vec<u32> = []
+        let spec: u32 = 0
+        while !p.is("function") && !p.is("subroutine") {
+            let at = p.here()
+            if p.is_type_spec() { spec = p.type_spec()? } else {
+                let w = p.name()?
+                pre.push(p.mk(.Name, w, [], at))
+            }
+        }
+        let sub = p.is("subroutine")
+        p.adv()
+        let at = p.here()
+        let nm = p.name()?
+        let args: Vec<u32> = []
+        if p.take("(") {
+            while p.t() == .Name {
+                let q = p.here()
+                let x = p.name()?
+                args.push(p.mk(.Name, x, [], q))
+                if !p.take(",") { break }
+            }
+            p.want(")")?
+        } else if !sub { fail Bad { pos: p.here(), msg: "expected '(' in FUNCTION statement" } }
+        let res: u32 = 0
+        if p.take("result") {
+            p.want("(")?
+            let q = p.here()
+            let x = p.name()?
+            res = p.mk(.Name, x, [], q)
+            p.want(")")?
+        } else if !sub {
+            res = p.mk(.Name, nm, [], at)
+        }
+        if p.is("bind") { fail Bad { pos: p.here(), msg: "BIND(C) is not supported" } }
+        p.eol()?
+        let al = p.mk(.List, "", args, pos)
+        let pl = p.mk(.List, "", pre, pos)
+        return if sub { p.unit_rest(.Sub, "subroutine", nm, [al, res, spec, pl], pos)? } else { p.unit_rest(.Func, "function", nm, [al, res, spec, pl], pos)? }
+    }
+    let nm = ""
+    if p.is("program") && !p.is_assignment() {
+        p.adv()
+        nm = p.name()?
+        p.eol()?
+    }
+    p.unit_rest(.Program, "program", nm, [], pos)?
+}
+
+/// Specification part, execution part and CONTAINS part; `head` is [args, result, spec, prefixes].
+fn P.unit_rest(mut p: P, k: K, word: str, name: str, head: Vec<u32>, pos: u64) -> u32 fails { Bad } {
+    let decls: Vec<u32> = []
+    loop {
+        if p.t() == .Int && p.is_at(1, "format") { decls.push(p.stmt()?) }
+        let d = p.decl_stmt()?
+        if d == 0 { break }
+        decls.push(d)
+    }
+    let body: u32 = p.block("")?
+    if k == .Module && p.n[body.to_u64()].kids.len() > 0 {
+        fail Bad { pos: p.n[p.n[body.to_u64()].kids[0].to_u64()].pos, msg: "executable statement in MODULE specification part" }
+    }
+    let subs: Vec<u32> = []
+    if p.take("contains") {
+        p.eol()?
+        while p.is_function() { subs.push(p.unit()?) }
+    }
+    p.end_of(word, name)?
+    let d = p.mk(.List, "", decls, pos)
+    let c = p.mk(.List, "", subs, pos)
+    let h: Vec<u32> = head.clone()
+    while h.len() < 4 { h.push(0) }
+    p.mk(k, name, [h[0], h[1], h[2], d, body, c, h[3]], pos)
+}
+
+/// Parses one file's program units, appending to `p.n`.
+pub fn P.file(mut p: P) -> Vec<u32> fails { Bad } {
+    let out: Vec<u32> = []
+    while p.t() == .Eol { p.adv() }
+    while p.t() != .Eof { out.push(p.unit()?) }
+    out
+}
+
+// ---------------------------------------------------------------- statements
+
+/// Whether the statement at the cursor is `designator = ...` or `designator => ...`.
+fn P.is_assignment(p: P) -> bool {
+    let j = p.i
+    loop {
+        if p.toks[j].t != .Name { return false }
+        j += 1
+        while p.toks[j].s == "(" && p.toks[j].t == .Op { j = p.skip_group(j) }
+        if p.toks[j].t == .Op && p.toks[j].s == "%" { j += 1 } else { break }
+    }
+    p.toks[j].t == .Op && (p.toks[j].s == "=" || p.toks[j].s == "=>")
+}
+
+fn P.at_block_end(p: P) -> bool {
+    if p.t() == .Eof { return true }
+    if p.t() != .Name || p.is_assignment() { return false }
+    let s = p.toks[p.i].s.clone()
+    s == "end" || s == "enddo" || s == "endif" || s == "endselect" || s == "endwhere" || s == "endassociate" || s == "endblock"
+        || s == "endprogram" || s == "endmodule" || s == "endfunction" || s == "endsubroutine" || s == "endforall"
+        || s == "else" || s == "elseif" || s == "elsewhere" || s == "case" || s == "contains"
+}
+
+/// Statements up to a closing keyword, or through the one labelled `label` when that is given.
+fn P.block(mut p: P, label: str) -> u32 fails { Bad } {
+    let pos = p.here()
+    let out: Vec<u32> = []
+    while !p.at_block_end() {
+        let hit = label != "" && p.t() == .Int && p.is(label)
+        let s = p.stmt()?
+        out.push(s)
+        // Nested loops may end on one shared labelled statement.
+        let last = p.n[s.to_u64()].kids.len()
+        let shared = label != "" && last > 0 && p.n[p.n[s.to_u64()].kids[last - 1].to_u64()].s == "closed $label"
+        if hit || shared { return p.mk(.Block, "closed $label", out, pos) }
+    }
+    p.mk(.Block, "", out, pos)
+}
+
+fn P.stmt(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    if p.t() == .Int {
+        let l = p.tok()
+        p.adv()
+        if p.t() == .Eol { fail Bad { pos, msg: "statement label without a statement" } }
+        if p.take("format") {
+            let f = p.tok()
+            p.adv()
+            p.eol()?
+            let e = p.mk(.Str, f, [], pos)
+            return p.mk(.Label, l, [0, e], pos)
+        }
+        let s = p.stmt()?
+        return p.mk(.Label, l, [s], pos)
+    }
+    if p.t() == .Name && p.is_at(1, ":") && p.toks[p.i + 2].t == .Name {
+        let nm = p.name()?
+        p.adv()
+        return p.construct(nm, pos)?
+    }
+    let s = p.simple()?
+    if s != 0 {
+        p.eol()?
+        return s
+    }
+    p.construct("", pos)?
+}
+
+fn P.construct(mut p: P, name: str, pos: u64) -> u32 fails { Bad } {
+    let w = p.tok()
+    if p.t() != .Name { fail Bad { pos, msg: "unexpected '$w' at start of statement" } }
+    match w {
+        "if" => {
+            p.adv()
+            p.want("(")?
+            let c = p.expr()?
+            p.want(")")?
+            if p.take("then") {
+                p.eol()?
+                return p.if_rest(c, name, pos)?
+            }
+            if p.t() == .Int { fail Bad { pos, msg: "arithmetic IF is not supported" } }
+            if p.t() == .Eol { fail Bad { pos: p.here(), msg: "expected 'then' or a statement after IF condition" } }
+            let s = p.simple()?
+            if s == 0 { fail Bad { pos: p.here(), msg: "invalid statement '${p.tok()}' after IF condition" } }
+            p.eol()?
+            let b = p.mk(.Block, "", [s], pos)
+            p.mk(.If, "", [c, b, 0], pos)
+        }
+        "do" => p.do_stmt(name, pos)?
+        "select" | "selectcase" => {
+            p.adv()
+            if w == "select" {
+                if p.is("type") { fail Bad { pos, msg: "SELECT TYPE is not supported" } }
+                p.want("case")?
+            }
+            p.want("(")?
+            let e = p.expr()?
+            p.want(")")?
+            p.eol()?
+            let kids: Vec<u32> = [e]
+            while p.is("case") {
+                let at = p.here()
+                p.adv()
+                let items: Vec<u32> = [0]
+                let d = ""
+                if p.take("default") { d = "default" } else {
+                    let as_ = p.args()?
+                    for x in as_ { items.push(x) }
+                    if items.len() == 1 { fail Bad { pos: at, msg: "empty CASE selector" } }
+                }
+                p.eol()?
+                items[0] = p.block("")?
+                kids.push(p.mk(.Case, d, items, at))
+            }
+            p.end_of("select", name)?
+            p.mk(.Select, name, kids, pos)
+        }
+        "where" => {
+            p.adv()
+            p.want("(")?
+            let m = p.expr()?
+            p.want(")")?
+            if p.t() != .Eol {
+                let s = p.simple()?
+                if s == 0 { fail Bad { pos, msg: "expected an assignment after WHERE" } }
+                p.eol()?
+                let b = p.mk(.Block, "", [s], pos)
+                return p.mk(.Where, "", [m, b, 0], pos)
+            }
+            p.eol()?
+            p.where_rest(m, pos)?
+        }
+        "forall" => {
+            p.adv()
+            let kids = p.conc_header()?
+            if p.t() != .Eol {
+                let s = p.simple()?
+                p.eol()?
+                kids.push(p.mk(.Block, "", [s], pos))
+            } else {
+                p.eol()?
+                kids.push(p.block("")?)
+                p.end_of("forall", name)?
+            }
+            p.mk(.Conc, "forall", kids, pos)
+        }
+        "associate" => {
+            p.adv()
+            let as_ = p.assoc_list()?
+            p.eol()?
+            let b = p.block("")?
+            p.end_of("associate", name)?
+            p.mk(.Assoc, name, [as_, b], pos)
+        }
+        "block" => {
+            p.adv()
+            p.eol()?
+            let decls: Vec<u32> = []
+            loop {
+                let d = p.decl_stmt()?
+                if d == 0 { break }
+                decls.push(d)
+            }
+            let b = p.block("")?
+            p.end_of("block", name)?
+            let d = p.mk(.List, "", decls, pos)
+            p.mk(.Assoc, "block $name", [d, b], pos)
+        }
+        _ => {
+            if p.decl_stmt()? != 0 { fail Bad { pos, msg: "declaration statement after executable statements" } }
+            fail Bad { pos, msg: "unclassifiable statement near '$w'" }
+        }
+    }
+}
+
+fn P.assoc_list(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    p.want("(")?
+    let ks: Vec<u32> = []
+    loop {
+        let at = p.here()
+        let nm = p.name()?
+        p.want("=>")?
+        let e = p.expr()?
+        ks.push(p.mk(.Kw, nm, [e], at))
+        if !p.take(",") { break }
+    }
+    p.want(")")?
+    p.mk(.List, "", ks, pos)
+}
+
+fn P.if_rest(mut p: P, c: u32, name: str, pos: u64) -> u32 fails { Bad } {
+    let b = p.block("")?
+    let at = p.here()
+    let els: u32 = 0
+    if p.is("elseif") || (p.is("else") && p.is_at(1, "if")) {
+        if p.take("else") { }
+        p.adv()
+        p.want("(")?
+        let c2 = p.expr()?
+        p.want(")")?
+        p.want("then")?
+        if name != "" { let _ = p.take(name) }
+        p.eol()?
+        els = p.if_rest(c2, name, at)?
+        return p.mk(.If, name, [c, b, els], pos)
+    }
+    if p.take("else") {
+        if name != "" { let _ = p.take(name) }
+        p.eol()?
+        els = p.block("")?
+    }
+    p.end_of("if", name)?
+    p.mk(.If, name, [c, b, els], pos)
+}
+
+fn P.where_rest(mut p: P, m: u32, pos: u64) -> u32 fails { Bad } {
+    let b = p.block("")?
+    let at = p.here()
+    if p.is("elsewhere") || (p.is("else") && p.is_at(1, "where")) {
+        if p.take("else") { }
+        p.adv()
+        let m2: u32 = 0
+        if p.take("(") {
+            m2 = p.expr()?
+            p.want(")")?
+            p.eol()?
+            let r = p.where_rest(m2, at)?
+            return p.mk(.Where, "", [m, b, r], pos)
+        }
+        p.eol()?
+        let e = p.block("")?
+        p.end_of("where", "")?
+        return p.mk(.Where, "", [m, b, e], pos)
+    }
+    p.end_of("where", "")?
+    p.mk(.Where, "", [m, b, 0], pos)
+}
+
+/// `(i = 1:n[:s], ..., [mask])` as ImpDo headers followed by the mask (or 0).
+fn P.conc_header(mut p: P) -> Vec<u32> fails { Bad } {
+    let out: Vec<u32> = []
+    p.want("(")?
+    let _ = p.take("integer") && p.take("::")
+    while p.t() == .Name && p.is_at(1, "=") {
+        let at = p.here()
+        let nm = p.name()?
+        let v = p.mk(.Name, nm, [], at)
+        p.adv()
+        let lo = p.expr()?
+        p.want(":")?
+        let hi = p.expr()?
+        let st: u32 = 0
+        if p.take(":") { st = p.expr()? }
+        out.push(p.mk(.ImpDo, "", [v, lo, hi, st], at))
+        if !p.take(",") { break }
+    }
+    if out.len() == 0 { fail Bad { pos: p.here(), msg: "expected 'index = lo:hi'" } }
+    let mask: u32 = 0
+    if !p.is(")") { mask = p.expr()? }
+    p.want(")")?
+    out.push(mask)
+    out
+}
+
+fn P.do_stmt(mut p: P, name: str, pos: u64) -> u32 fails { Bad } {
+    p.adv()
+    let label = ""
+    if p.t() == .Int {
+        label = p.tok()
+        p.adv()
+        let _ = p.take(",")
+    }
+    let k = K.While
+    let kids: Vec<u32> = [0]
+    if p.is("while") && p.is_at(1, "(") {
+        p.adv()
+        p.want("(")?
+        kids[0] = p.expr()?
+        p.want(")")?
+    } else if p.take("concurrent") {
+        k = .Conc
+        kids = p.conc_header()?
+    } else if p.t() == .Name {
+        k = .Do
+        kids = p.do_header()?
+    }
+    p.eol()?
+    let b = p.block(label)?
+    if label == "" { p.end_of("do", name)? }
+    else if p.n[b.to_u64()].s != "closed $label" { fail Bad { pos, msg: "missing statement label $label ending DO loop" } }
+    kids.push(b)
+    p.mk(k, name, kids, pos)
+}
+
+fn P.io_items(mut p: P, move first: u32) -> Vec<u32> fails { Bad } {
+    let kids: Vec<u32> = [first]
+    if p.t() == .Eol { return kids }
+    loop {
+        kids.push(p.item()?)
+        if !p.take(",") { break }
+    }
+    kids
+}
+
+/// Statements allowed after a logical IF. Returns 0 when the statement is a construct.
+fn P.simple(mut p: P) -> u32 fails { Bad } {
+    let pos = p.here()
+    if p.t() != .Name { fail Bad { pos, msg: "unexpected '${p.tok()}' at start of statement" } }
+    if p.is_assignment() {
+        let l = p.primary()?
+        let ptr = p.is("=>")
+        p.adv()
+        let r = p.expr()?
+        return p.mk(if ptr { .PtrAssign } else { .Assign }, "", [l, r], pos)
+    }
+    let w = p.tok()
+    match w {
+        "call" => {
+            p.adv()
+            let e = p.primary()?
+            if p.n[e.to_u64()].k != .Call { e = p.mk(.Call, "", [e], pos) }
+            p.mk(.CallS, "", [e], pos)
+        }
+        "print" => {
+            p.adv()
+            let f = if p.is("*") { p.star() } else { p.expr()? }
+            if p.t() != .Eol { p.want(",")? }
+            let kids = p.io_items(f)?
+            p.mk(.Print, "", kids, pos)
+        }
+        "write" | "read" | "open" | "close" | "rewind" => {
+            p.adv()
+            if w == "read" && !p.is("(") {
+                let f = if p.is("*") { p.star() } else { p.expr()? }
+                if p.t() != .Eol { p.want(",")? }
+                let st = p.mk(.Star, "*", [], pos)
+                let c = p.mk(.List, "", [st, f], pos)
+                let kids = p.io_items(c)?
+                return p.mk(.Read, "", kids, pos)
+            }
+            let ctl: Vec<u32> = []
+            if w == "rewind" && !p.is("(") { ctl.push(p.expr()?) } else { ctl = p.args()? }
+            let c = p.mk(.List, "", ctl, pos)
+            if w == "open" { return p.mk(.Open, "", [c], pos) }
+            if w == "close" { return p.mk(.Close, "", [c], pos) }
+            if w == "rewind" { return p.mk(.Rewind, "", [c], pos) }
+            let kids = p.io_items(c)?
+            p.mk(if w == "write" { .Write } else { .Read }, "", kids, pos)
+        }
+        "exit" | "cycle" => {
+            p.adv()
+            let nm = ""
+            if p.t() == .Name { nm = p.name()? }
+            p.mk(if w == "exit" { .Exit } else { .Cycle }, nm, [], pos)
+        }
+        "return" => { p.adv(); p.mk(.Return, "", [], pos) }
+        "continue" => { p.adv(); p.mk(.Continue, "", [], pos) }
+        "stop" | "error" => {
+            p.adv()
+            if w == "error" { p.want("stop")? }
+            let c: u32 = 0
+            if p.t() != .Eol { c = p.expr()? }
+            p.mk(.Stop, w, [c], pos)
+        }
+        "goto" | "go" => {
+            p.adv()
+            if w == "go" { p.want("to")? }
+            let l = p.tok()
+            if p.t() != .Int { fail Bad { pos, msg: "computed GOTO is not supported" } }
+            p.adv()
+            p.mk(.Goto, l, [], pos)
+        }
+        "allocate" | "deallocate" | "nullify" => {
+            p.adv()
+            let as_ = p.args()?
+            p.mk(if w == "allocate" { .Alloc } else if w == "deallocate" { .Dealloc } else { .Nullify }, "", as_, pos)
+        }
+        _ => 0
+    }
+}
+
+test "precedence and unary minus" {
+    let show_ = parse_expr("-a**2 + b*c**d**2 .and. x")?
+    assert show_ == "(.and. (+ (- (** a 2)) (* b (** c (** d 2)))) x)"
+}
+priv fn parse_expr(s: str) -> str fails { Bad } {
+    let p = P { toks: lex(std.bytes.of_str(s), 0)?, i: 0, n: [Node { k: .Nil, s: "", kids: [], pos: 0 }] }
+    let e = p.expr()?
+    sexp(p, e)
+}
+priv fn sexp(p: P, e: u32) -> str {
+    let n = p.n[e.to_u64()].clone()
+    if n.kids.len() == 0 { return n.s.clone() }
+    let out = "(${n.s}"
+    for x in n.kids { out.push(" ${sexp(p, x)}") }
+    out.push(")")
+    out
+}

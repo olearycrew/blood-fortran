@@ -1,0 +1,257 @@
+/// Free-form Fortran lexer: source bytes to a flat token list.
+namespace bfc
+
+@derive(Copy, Eq)
+pub enum T {
+    Name
+    Int
+    Real
+    Str
+    Op
+    Eol
+    Eof
+}
+
+/// `pos` packs file, line and column; see `pos_of`.
+pub struct Tok {
+    t: T
+    s: str
+    pos: u64
+}
+
+/// A compile error. Compilation stops at the first one.
+pub struct Bad {
+    pos: u64
+    msg: str
+}
+
+pub fn pos_of(file: u64, line: u64, col: u64) -> u64 { (file << 48) | (line << 16) | (col & 65535) }
+pub fn pos_line(p: u64) -> u64 { (p >> 16) & 0xffffffff }
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv struct Lx {
+    file: u64
+    line: u64
+    bol: u64
+    i: u64
+    toks: Vec<Tok>
+}
+
+priv fn at(src: [u8], i: u64) -> u8 { if i < src.len() { src[i] } else { 0 } }
+
+priv fn text(src: [u8], a: u64, b: u64, pos: u64) -> str fails { Bad } {
+    std.text.from_utf8_slice(src[a..b]) catch {
+        Malformed { .. } => fail Bad { pos, msg: "source is not valid UTF-8" }
+    }
+}
+
+priv fn lower(src: [u8], a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in a..b { out.push_byte(low(src[i])) }
+    out.to_str() ?? ""
+}
+
+/// `i` sits just past an `&`. Returns the index where the statement resumes.
+priv fn resume_line(src: [u8], mut lx: Lx, start: u64) -> u64 fails { Bad } {
+    let i = start
+    while at(src, i) == ' ' || at(src, i) == '\t' || at(src, i) == '\r' { i += 1 }
+    if at(src, i) != '\n' && at(src, i) != '!' && i < src.len() {
+        fail Bad { pos: pos_of(lx.file, lx.line, start - lx.bol), msg: "unexpected text after continuation '&'" }
+    }
+    while i < src.len() {
+        let c = src[i]
+        if c == '\n' {
+            lx.line += 1
+            i += 1
+            lx.bol = i
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '!' {
+            while i < src.len() && src[i] != '\n' { i += 1 }
+        } else {
+            break
+        }
+    }
+    if at(src, i) == '&' { i + 1 } else { i }
+}
+
+priv fn dotted(w: str) -> str {
+    match w {
+        "eq" => "==", "ne" => "/=", "lt" => "<", "le" => "<=", "gt" => ">", "ge" => ">=",
+        "and" => ".and.", "or" => ".or.", "not" => ".not.", "eqv" => ".eqv.", "neqv" => ".neqv.",
+        "true" => ".true.", "false" => ".false.",
+        _ => ""
+    }
+}
+
+priv fn lex_number(src: [u8], start: u64) -> (u64, bool) {
+    let i = start
+    let real = false
+    while is_digit(at(src, i)) { i += 1 }
+    if at(src, i) == '.' {
+        let j = i + 1
+        while is_alpha(at(src, j)) { j += 1 }
+        if !(j > i + 1 && at(src, j) == '.') {
+            real = true
+            i += 1
+            while is_digit(at(src, i)) { i += 1 }
+        }
+    }
+    let e = low(at(src, i))
+    if e == 'e' || e == 'd' {
+        let j = i + 1
+        if at(src, j) == '+' || at(src, j) == '-' { j += 1 }
+        if is_digit(at(src, j)) {
+            real = true
+            i = j
+            while is_digit(at(src, i)) { i += 1 }
+        }
+    }
+    if at(src, i) == '_' && (is_digit(at(src, i + 1)) || is_alpha(at(src, i + 1))) {
+        i += 1
+        while is_digit(at(src, i)) || is_alpha(at(src, i)) { i += 1 }
+    }
+    (i, real)
+}
+
+priv fn radix_value(s: str, base: u64, pos: u64) -> str fails { Bad } {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = low(s.byte(i))
+        let d: u64 = if is_digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { 99 }
+        if d >= base || v > 0x0fffffffffffffff { fail Bad { pos, msg: "invalid BOZ literal" } }
+        v = v * base + d
+    }
+    "$v"
+}
+
+/// Tokenizes one file. Names are lower-cased; `;` and newlines both become `Eol`.
+pub fn lex(src: [u8], file: u64) -> Vec<Tok> fails { Bad } {
+    let lx = Lx { file, line: 1, bol: 0, i: 0, toks: [] }
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        let pos = pos_of(file, lx.line, i - lx.bol + 1)
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '!' {
+            while i < src.len() && src[i] != '\n' { i += 1 }
+        } else if c == '\n' || c == ';' {
+            lx.toks.push(Tok { t: .Eol, s: "end of statement", pos })
+            i += 1
+            if c == '\n' {
+                lx.line += 1
+                lx.bol = i
+            }
+        } else if c == '&' {
+            i = resume_line(src, mut lx, i + 1)?
+        } else if is_alpha(c) {
+            let a = i
+            while is_alpha(at(src, i)) || is_digit(at(src, i)) { i += 1 }
+            let w = lower(src, a, i)
+            let q = at(src, i)
+            let n = lx.toks.len()
+            let labelled = n > 0 && lx.toks[n - 1].t == .Int && (n == 1 || lx.toks[n - 2].t == .Eol)
+            if (q == '\'' || q == '"') && (w == "z" || w == "b" || w == "o") {
+                let b = i + 1
+                i = b
+                while i < src.len() && src[i] != q && src[i] != '\n' { i += 1 }
+                let base: u64 = if w == "z" { 16 } else if w == "o" { 8 } else { 2 }
+                lx.toks.push(Tok { t: .Int, s: radix_value(text(src, b, i, pos)?, base, pos)?, pos })
+                i += 1
+            } else if w == "format" && labelled {
+                // The body of FORMAT is not Fortran tokens: keep it as raw text.
+                while at(src, i) == ' ' { i += 1 }
+                let b = i
+                let depth: u64 = 0
+                let quote: u8 = 0
+                while i < src.len() && src[i] != '\n' {
+                    let ch = src[i]
+                    i += 1
+                    if quote != 0 {
+                        if ch == quote { quote = 0 }
+                    } else if ch == '\'' || ch == '"' {
+                        quote = ch
+                    } else if ch == '(' {
+                        depth += 1
+                    } else if ch == ')' {
+                        depth -= 1
+                        if depth == 0 { break }
+                    }
+                }
+                if depth != 0 || i == b { fail Bad { pos, msg: "malformed FORMAT statement" } }
+                lx.toks.push(Tok { t: .Name, s: w, pos })
+                lx.toks.push(Tok { t: .Str, s: text(src, b, i, pos)?, pos })
+            } else {
+                lx.toks.push(Tok { t: .Name, s: w, pos })
+            }
+        } else if is_digit(c) || (c == '.' && is_digit(at(src, i + 1))) {
+            let (e, real) = lex_number(src, i)
+            lx.toks.push(Tok { t: if real { .Real } else { .Int }, s: lower(src, i, e), pos })
+            i = e
+        } else if c == '.' {
+            let a = i + 1
+            i = a
+            while is_alpha(at(src, i)) { i += 1 }
+            let w = lower(src, a, i)
+            let op = dotted(w)
+            if at(src, i) != '.' || w == "" { fail Bad { pos, msg: "invalid character '.' in statement" } }
+            i += 1
+            lx.toks.push(Tok { t: .Op, s: if op == "" { ".$w." } else { op }, pos })
+        } else if c == '\'' || c == '"' {
+            let out = std.bytes.Bytes.new()
+            i += 1
+            loop {
+                if i >= src.len() || src[i] == '\n' { fail Bad { pos, msg: "unterminated character constant" } }
+                let ch = src[i]
+                if ch == c {
+                    if at(src, i + 1) == c {
+                        out.push_byte(c)
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                if ch == '&' {
+                    let j = i + 1
+                    while at(src, j) == ' ' || at(src, j) == '\t' || at(src, j) == '\r' { j += 1 }
+                    if at(src, j) == '\n' {
+                        i = resume_line(src, mut lx, i + 1)?
+                        continue
+                    }
+                }
+                out.push_byte(ch)
+                i += 1
+            }
+            let s = out.to_str() catch { Malformed { .. } => fail Bad { pos, msg: "source is not valid UTF-8" } }
+            lx.toks.push(Tok { t: .Str, s, pos })
+        } else {
+            let d = at(src, i + 1)
+            let two = (c == '*' && d == '*') || (c == '/' && (d == '/' || d == '=' || d == ')')) || (c == '=' && (d == '=' || d == '>'))
+                || (c == '<' && d == '=') || (c == '>' && d == '=') || (c == ':' && d == ':') || (c == '(' && d == '/' && at(src, i + 2) != '=')
+            let n: u64 = if two { 2 } else { 1 }
+            if c > 126 || !"()+-*/=<>:,%[]".contains(text(src, i, i + 1, pos)?) {
+                fail Bad { pos, msg: "invalid character in source" }
+            }
+            let s = text(src, i, i + n, pos)?
+            lx.toks.push(Tok { t: .Op, s: if s == "(/" { "[" } else if s == "/)" { "]" } else { s }, pos })
+            i += n
+        }
+    }
+    let pos = pos_of(file, lx.line, i - lx.bol + 1)
+    lx.toks.push(Tok { t: .Eol, s: "end of statement", pos })
+    lx.toks.push(Tok { t: .Eof, s: "end of file", pos })
+    lx.toks
+}
+
+test "continuations, dotted operators and kinds" {
+    let src = "X = 1.eq.2 .AND. &  ! note\n  & y%z ! c\nr=1.5d0_x; s='it''s'"
+    let ts = lex(std.bytes.of_str(src), 0)?
+    let out = ""
+    for t in ts { out.push("${t.s}|") }
+    assert out == "x|=|1|==|2|.and.|y|%|z|end of statement|r|=|1.5d0_x|end of statement|s|=|it's|end of statement|end of file|"
+}

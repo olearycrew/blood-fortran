@@ -1,0 +1,7 @@
+Package {
+    name: "frt"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["frt_*", "blood_last_trap_code", "strfromd", "strfromf", "strtod", "fwrite", "fflush", "getc", "ungetc", "fopen", "fclose", "malloc", "realloc", "free", "exit", "memcpy", "memmove", "memset", "memcmp", "time", "clock", "clock_gettime", "getenv", "strlen", "rewind", "remove"]
+    }
+}

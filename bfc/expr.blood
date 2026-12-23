@@ -1,0 +1,1160 @@
+/// Expressions: designators, scalar values, scalarized array operations and procedure references.
+///
+/// An array expression is compiled in two steps. `prep` evaluates its array-valued leaves and scalar
+/// parts once; `ev` with subscripts `ix` then yields one element inside whatever loop nest is open.
+namespace bfc
+
+/// A resolved designator. `arr` is meaningful when `r > 0`; `slot` when it is allocatable or a pointer.
+pub struct D {
+    ty: Ty
+    r: u32 = 0
+    addr: str = ""
+    len: str = "0"
+    arr: Arr
+    slot: str = ""
+    alloc: bool = false
+    ptr: bool = false
+    colon: bool = false
+}
+fn no_arr(ty: Ty) -> Arr { Arr { ty, base: "", el: "0" } }
+
+pub struct Nest { cnt: str, head: str, exit: str }
+
+fn Gen.open_loops(mut g: Gen, ext: Vec<str>) -> Vec<str> {
+    let ix: Vec<str> = []
+    for _ in 0..ext.len() { ix.push("") }
+    for j in 0..ext.len() {
+        let r = ext.len() - 1 - j
+        let cnt = g.slot("i64")
+        g.ln("store i64 0, ptr $cnt")
+        let l = Nest { cnt: cnt.clone(), head: g.lab("lh"), exit: g.lab("lx") }
+        g.place(l.head)
+        let c = g.op("load i64, ptr $cnt")
+        let t = g.op("icmp slt i64 $c, ${ext[r]}")
+        let b = g.lab("lb")
+        g.cbr(t, b, l.exit)
+        g.place(b)
+        ix[r] = c
+        g.f.nest.push(move l)
+    }
+    ix
+}
+fn Gen.close_loops(mut g: Gen, n: u64) {
+    for _ in 0..n {
+        let k = g.f.nest.len() - 1
+        let l = Nest { cnt: g.f.nest[k].cnt.clone(), head: g.f.nest[k].head.clone(), exit: g.f.nest[k].exit.clone() }
+        g.f.nest.truncate(k)
+        let c = g.op("load i64, ptr ${l.cnt}")
+        let d = g.op("add nuw nsw i64 $c, 1")
+        g.ln("store i64 $d, ptr ${l.cnt}")
+        g.br(l.head)
+        g.place(l.exit)
+    }
+}
+/// Address of the element at zero-based subscripts `ix`.
+fn Gen.elem(mut g: Gen, x: Arr, ix: Vec<str>) -> str {
+    let off = "0"
+    for r in 0..ix.len() {
+        let t = g.mul(ix[r], x.st[r])
+        off = g.add(off, t)
+    }
+    g.gep(x.base, off)
+}
+
+// ---------------------------------------------------------------- values
+
+fn real_lit(x: f64, k: u32) -> str {
+    let y = if k == 4 { x.to_f32().to_f64() } else { x }
+    let b = std.f64.to_bits(y)
+    let o = std.bytes.Bytes.new()
+    o.push_str("0x")
+    for i in 0..16u64 { o.push_byte("0123456789ABCDEF".byte((b >> (60 - 4 * i)) & 15)) }
+    o.to_str() ?? ""
+}
+
+fn convert(a: Ast, mut g: Gen, v: Val, t: Ty, e: u32) -> Val fails { Bad } {
+    if v.ty == t { return v.clone() }
+    let x = v.v.clone()
+    let ok = (is_num(v.ty) && is_num(t)) || (v.ty.b == .Log && t.b == .Log)
+    if !ok { fail bad(a, e, "cannot convert ${g.ty_name(v.ty)} to ${g.ty_name(t)}") }
+    let from = lt(v.ty)
+    let to = lt(t)
+    let r = match t.b {
+        .Int => match v.ty.b {
+            .Int => {
+                if lit(x) is .Some(n) {
+                    let m = match t.k { 1 => n.to_i8().to_i64(), 2 => n.to_i16().to_i64(), 4 => n.to_i32().to_i64(), _ => n }
+                    "$m"
+                } else if t.k > v.ty.k { g.op("sext $from $x to $to") } else { g.op("trunc $from $x to $to") }
+            }
+            .Real => {
+                let s = if v.ty.k == 4 { "f32" } else { "f64" }
+                g.need("declare $to @llvm.fptosi.sat.$to.$s($from)")
+                g.op("call $to @llvm.fptosi.sat.$to.$s($from $x)")
+            }
+            _ => {
+                let re = g.op("extractvalue $from $x, 0")
+                return convert(a, mut g, Val { ty: real_of(v.ty), v: re }, t, e)?
+            }
+        }
+        .Real => match v.ty.b {
+            .Int => if lit(x) is .Some(n) && n < 9007199254740992 && n > -9007199254740992 { real_lit(n.to_f64(), t.k) } else { g.op("sitofp $from $x to $to") }
+            .Real => if t.k == 8 { g.op("fpext float $x to double") } else { g.op("fptrunc double $x to float") }
+            _ => {
+                let re = g.op("extractvalue $from $x, 0")
+                return convert(a, mut g, Val { ty: real_of(v.ty), v: re }, t, e)?
+            }
+        }
+        .Cpx => {
+            let rk = real_of(t)
+            let im = Val { ty: rk, v: real_lit(0.0, t.k) }
+            let re = v.clone()
+            if v.ty.b == .Cpx {
+                re = Val { ty: real_of(v.ty), v: g.op("extractvalue $from $x, 0") }
+                let q = Val { ty: real_of(v.ty), v: g.op("extractvalue $from $x, 1") }
+                im = convert(a, mut g, q, rk, e)?
+            }
+            let q = convert(a, mut g, re, rk, e)?
+            g.cplx(t, q.v, im.v)
+        }
+        _ => x
+    }
+    Val { ty: t, v: r }
+}
+fn Gen.cplx(mut g: Gen, t: Ty, re: str, im: str) -> str {
+    let e = lt(real_of(t))
+    let p = g.op("insertvalue ${lt(t)} undef, $e $re, 0")
+    g.op("insertvalue ${lt(t)} $p, $e $im, 1")
+}
+
+/// Calls a libm or LLVM math function on a REAL value; `f` names the double version.
+fn Gen.math(mut g: Gen, f: str, x: Val) -> Val {
+    let t = lt(x.ty)
+    let n = if f.starts_with("llvm.") { if x.ty.k == 4 { "$f.f32" } else { "$f.f64" } } else if x.ty.k == 4 { "${f}f" } else { f.clone() }
+    g.need("declare $t @$n($t)")
+    Val { ty: x.ty, v: g.op("call $t @$n($t ${x.v})") }
+}
+/// Calls a C99 complex function in double precision.
+fn Gen.cmath(mut g: Gen, f: str, args: Vec<Val>) -> str {
+    if args[0].ty.k == 4 {
+        // The x86-64 ABI passes and returns `float _Complex` as <2 x float>.
+        let ps = ""
+        for x in args {
+            let re = g.op("extractvalue {float, float} ${x.v}, 0")
+            let im = g.op("extractvalue {float, float} ${x.v}, 1")
+            let h = g.op("insertelement <2 x float> undef, float $re, i32 0")
+            let p = g.op("insertelement <2 x float> $h, float $im, i32 1")
+            ps.push(if ps == "" { "<2 x float> $p" } else { ", <2 x float> $p" })
+        }
+        g.need("declare <2 x float> @${f}f(<2 x float>${if args.len() == 2 { ", <2 x float>" } else { "" }})")
+        let r = g.op("call <2 x float> @${f}f($ps)")
+        let re = g.op("extractelement <2 x float> $r, i32 0")
+        let im = g.op("extractelement <2 x float> $r, i32 1")
+        let h = g.op("insertvalue {float, float} undef, float $re, 0")
+        return g.op("insertvalue {float, float} $h, float $im, 1")
+    }
+    let ps = ""
+    let sig = ""
+    for x in args {
+        for i in 0..2u64 {
+            let p = g.op("extractvalue ${lt(x.ty)} ${x.v}, $i")
+            if ps != "" { ps.push(", "); sig.push(", ") }
+            ps.push("double $p")
+            sig.push("double")
+        }
+    }
+    g.need("declare {double, double} @$f($sig)")
+    g.op("call {double, double} @$f($ps)")
+}
+
+fn Gen.pow(a: Ast, mut g: Gen, e: u32, t: Ty, x: Val, y: Val) -> Val fails { Bad } {
+    let l = lt(t)
+    if y.ty.b == .Int && lit(y.v) is .Some(n) && n >= 1 && n <= 4 && t.b != .Cpx {
+        let b = convert(a, mut g, x, t, e)?
+        let m = if t.b == .Int { "mul" } else { "fmul" }
+        if n == 1 { return b }
+        let sq = g.op("$m $l ${b.v}, ${b.v}")
+        if n == 2 { return Val { ty: t, v: sq } }
+        return Val { ty: t, v: if n == 3 { g.op("$m $l $sq, ${b.v}") } else { g.op("$m $l $sq, $sq") } }
+    }
+    if t.b == .Int {
+        let p = g.i64_of(x)
+        let q = g.i64_of(y)
+        let r = Val { ty: INT8, v: g.op("call i64 @ipow(i64 $p, i64 $q)") }
+        return convert(a, mut g, r, t, e)?
+    }
+    let b = convert(a, mut g, x, t, e)?
+    if t.b == .Cpx && y.ty.b == .Int { return Val { ty: t, v: g.op("call $l @cpowi${t.k}($l ${b.v}, i64 ${g.i64_of(y)})") } }
+    if t.b == .Cpx {
+        let c = convert(a, mut g, y, t, e)?
+        let r = Val { ty: t, v: g.cmath("cpow", [b, c]) }
+        return r
+    }
+    if y.ty.b == .Int {
+        let q = convert(a, mut g, y, INT4, e)?
+        let s = if t.k == 4 { "f32" } else { "f64" }
+        g.need("declare $l @llvm.powi.$s.i32($l, i32)")
+        return Val { ty: t, v: g.op("call $l @llvm.powi.$s.i32($l ${b.v}, i32 ${q.v})") }
+    }
+    let c = convert(a, mut g, y, t, e)?
+    let f = if t.k == 4 { "powf" } else { "pow" }
+    g.need("declare $l @$f($l, $l)")
+    Val { ty: t, v: g.op("call $l @$f($l ${b.v}, $l ${c.v})") }
+}
+
+fn binop(a: Ast, mut g: Gen, e: u32, x: Val, y: Val) -> Val fails { Bad } {
+    let op = a.s(e)
+    let rt_ = ty_of(a, mut g, e)?.ty
+    match op {
+        "+" | "-" | "*" | "/" | "**" => {
+            if op == "**" { return Gen.pow(a, mut g, e, rt_, x, y)? }
+            let p = convert(a, mut g, x, rt_, e)?.v
+            let q = convert(a, mut g, y, rt_, e)?.v
+            let l = lt(rt_)
+            let v = match rt_.b {
+                .Int => match op {
+                    "+" => if is_lit(q, 0) { p } else { g.op("add $l $p, $q") }
+                    "-" => if is_lit(q, 0) { p } else { g.op("sub $l $p, $q") }
+                    "*" => g.op("mul $l $p, $q")
+                    _ => g.idiv("sdiv", rt_, p, q, a.pos(e))
+                }
+                .Real => {
+                    let w = match op { "+" => "fadd", "-" => "fsub", "*" => "fmul", _ => "fdiv" }
+                    g.op("$w $l $p, $q")
+                }
+                _ => g.cpx_op(op, rt_, p, q)
+            }
+            Val { ty: rt_, v }
+        }
+        "//" => {
+            let n = g.add(x.len, y.len)
+            let p = g.temp(n)
+            g.memcpy(p, x.v, x.len)
+            let q = g.gep(p, x.len)
+            g.memcpy(q, y.v, y.len)
+            Val { ty: CHR, v: p, len: n }
+        }
+        ".eqv." => Val { ty: rt_, v: g.op("icmp eq i1 ${x.v}, ${y.v}") }
+        ".neqv." => Val { ty: rt_, v: g.op("icmp ne i1 ${x.v}, ${y.v}") }
+        _ => compare(a, mut g, e, op, x, y)?
+    }
+}
+fn compare(a: Ast, mut g: Gen, e: u32, op: str, x: Val, y: Val) -> Val fails { Bad } {
+    let (ic, fc) = match op {
+        "==" => ("eq", "oeq"), "/=" => ("ne", "une"), "<" => ("slt", "olt"),
+        "<=" => ("sle", "ole"), ">" => ("sgt", "ogt"), _ => ("sge", "oge")
+    }
+    if x.ty.b == .Chr {
+        let c = g.op("call i32 @frt_cmp(ptr ${x.v}, i64 ${x.len}, ptr ${y.v}, i64 ${y.len})")
+        return Val { ty: LOG4, v: g.op("icmp $ic i32 $c, 0") }
+    }
+    let t = promote(x.ty, y.ty)
+    let p = convert(a, mut g, x, t, e)?.v
+    let q = convert(a, mut g, y, t, e)?.v
+    if t.b == .Int { return Val { ty: LOG4, v: g.op("icmp $ic ${lt(t)} $p, $q") } }
+    if t.b == .Real { return Val { ty: LOG4, v: g.op("fcmp $fc ${lt(t)} $p, $q") } }
+    let l = lt(real_of(t))
+    let c0 = g.op("extractvalue ${lt(t)} $p, 0")
+    let d0 = g.op("extractvalue ${lt(t)} $q, 0")
+    let c1 = g.op("extractvalue ${lt(t)} $p, 1")
+    let d1 = g.op("extractvalue ${lt(t)} $q, 1")
+    let r = g.op("fcmp $fc $l $c0, $d0")
+    let s = g.op("fcmp $fc $l $c1, $d1")
+    Val { ty: LOG4, v: g.op("${if op == "==" { "and" } else { "or" }} i1 $r, $s") }
+}
+/// Integer division or remainder, stopping on a zero divisor.
+fn Gen.idiv(mut g: Gen, op: str, t: Ty, p: str, q: str, pos: u64) -> str {
+    if !(lit(q) is .Some(n) && n != 0) {
+        let ok = g.op("icmp ne ${lt(t)} $q, 0")
+        g.guard(ok, pos, "Integer divide by zero")
+    }
+    g.op("$op ${lt(t)} $p, $q")
+}
+fn Gen.cpx_op(mut g: Gen, op: str, t: Ty, p: str, q: str) -> str {
+    let l = lt(real_of(t))
+    let c = lt(t)
+    if op == "/" { return g.op("call $c @cdiv${t.k}($c $p, $c $q)") }
+    let a = g.op("extractvalue $c $p, 0")
+    let b = g.op("extractvalue $c $p, 1")
+    let x = g.op("extractvalue $c $q, 0")
+    let y = g.op("extractvalue $c $q, 1")
+    if op == "*" {
+        let ax = g.op("fmul $l $a, $x")
+        let by = g.op("fmul $l $b, $y")
+        let ay = g.op("fmul $l $a, $y")
+        let bx = g.op("fmul $l $b, $x")
+        let re = g.op("fsub $l $ax, $by")
+        let im = g.op("fadd $l $ay, $bx")
+        return g.cplx(t, re, im)
+    }
+    let w = if op == "+" { "fadd" } else { "fsub" }
+    let re = g.op("$w $l $a, $x")
+    let im = g.op("$w $l $b, $y")
+    g.cplx(t, re, im)
+}
+
+// ---------------------------------------------------------------- designators
+
+fn is_designator(a: Ast, mut g: Gen, e: u32) -> bool fails { Bad } {
+    match a.k(e) {
+        .Name => {
+            let i = g.find(a.s(e))
+            i == 0 || (g.syms[i.to_u64()].kind == .Var && !g.syms[i.to_u64()].external)
+        }
+        .Comp => is_designator(a, mut g, a.kid(e, 0))?
+        .Call => head(a, mut g, e)? == .Data && is_designator(a, mut g, a.kid(e, 0))?
+        _ => false
+    }
+}
+/// The variable a designator starts from, 0 when it is not one.
+fn root(a: Ast, g: Gen, e: u32) -> u32 {
+    let x = e
+    while a.k(x) == .Comp || a.k(x) == .Call { x = a.kid(x, 0) }
+    if a.k(x) == .Name { g.find(a.s(x)) } else { 0 }
+}
+
+fn des(a: Ast, mut g: Gen, e: u32) -> D fails { Bad } {
+    let t = ty_of(a, mut g, e)?
+    let d = D { ty: t.ty, r: t.r, arr: no_arr(t.ty) }
+    match a.k(e) {
+        .Name => {
+            let i = Gen.var(a, mut g, e)?
+            let s = g.syms[i.to_u64()].clone()
+            if s.kind != .Var || s.external { fail bad(a, e, "'${s.name}' is not a variable") }
+            let st = stor(a, mut g, i)?
+            d.alloc = s.alloc
+            d.ptr = s.ptr
+            d.colon = s.lenk == .Colon
+            if s.alloc || s.ptr {
+                deref(mut g, mut d, st.addr, st.len)
+            } else if s.rank > 0 {
+                if st.arr is .Some(x) { d.arr = x.clone() }
+                d.len = d.arr.el.clone()
+            } else {
+                d.addr = st.addr
+                d.len = st.len
+            }
+        }
+        .Comp => {
+            let .Some(f) = Gen.field(a, mut g, e)? else { fail bad(a, e, "'${a.s(e)}' is not a component") }
+            let k = a.kid(e, 0)
+            let b = object(a, mut g, k)?
+            if b.r > 0 {
+                if f.alloc || f.ptr { fail bad(a, e, "allocatable or pointer component of an array section is not supported") }
+                d.arr = b.arr.clone()
+                d.arr.ty = f.ty
+                d.arr.base = g.gep(b.arr.base, "${f.off}")
+                d.arr.el = if f.ty.b == .Chr { "${f.len}" } else { "${size_of(g, f.ty)}" }
+                d.len = d.arr.el.clone()
+                return d
+            }
+            let p = g.gep(b.addr, "${f.off}")
+            d.alloc = f.alloc
+            d.ptr = f.ptr
+            d.colon = f.len < 0
+            if f.alloc || f.ptr {
+                deref(mut g, mut d, p, "${f.len}")
+            } else if f.rank > 0 {
+                d.arr = field_arr(g, f, p)
+                d.len = d.arr.el.clone()
+            } else {
+                d.addr = p
+                d.len = "${f.len}"
+            }
+        }
+        .Call => {
+            let b = des(a, mut g, a.kid(e, 0))?
+            let args = a.rest(e, 1)
+            if b.r == 0 {
+                substring(a, mut g, b, args[0], mut d)?
+                return d
+            }
+            subscript(a, mut g, e, b.arr, args, mut d)?
+        }
+        _ => fail bad(a, e, "expected a variable")
+    }
+    d
+}
+/// The object left of `%`: a designator or a function result.
+fn object(a: Ast, mut g: Gen, e: u32) -> D fails { Bad } {
+    if is_designator(a, mut g, e)? { return des(a, mut g, e)? }
+    let v = ev(a, mut g, e, [])?
+    D { ty: v.ty, addr: v.v, arr: no_arr(v.ty) }
+}
+
+fn deref(mut g: Gen, mut d: D, slot: str, len: str) {
+    d.slot = slot.clone()
+    d.len = len.clone()
+    if d.r > 0 {
+        d.arr = g.read_desc(d.ty, slot, d.r)
+        // An unallocated character array has no element length yet; use the declared one.
+        if d.ty.b == .Chr && !d.colon && len != "" { d.arr.el = len.clone() }
+        d.len = d.arr.el.clone()
+    } else {
+        d.addr = g.op("load ptr, ptr $slot$DESC")
+        if d.colon { d.len = g.word(slot, 8) }
+    }
+}
+
+fn substring(a: Ast, mut g: Gen, b: D, x: u32, mut d: D) fails { Bad } {
+    let lo = if a.kid(x, 0) == 0 { "1" } else { int_arg(a, mut g, a.kid(x, 0))? }
+    let hi = if a.kid(x, 1) == 0 { b.len.clone() } else { int_arg(a, mut g, a.kid(x, 1))? }
+    let o = g.sub(lo, "1")
+    let n = g.sub(hi, o)
+    d.len = g.pos0(n)
+    if g.checks && !(is_lit(lo, 1) && a.kid(x, 1) == 0) {
+        // Valid when empty, or 1 <= lo and hi <= len.
+        let e = g.op("icmp eq i64 ${d.len}, 0")
+        let p = g.op("icmp sge i64 $lo, 1")
+        let q = g.op("icmp sle i64 $hi, ${b.len}")
+        let r = g.op("and i1 $p, $q")
+        let ok = g.op("or i1 $e, $r")
+        g.guard(ok, a.pos(x), "Substring out of bounds")
+    }
+    d.addr = g.gep(b.addr, o)
+}
+
+fn subscript(a: Ast, mut g: Gen, e: u32, x: Arr, args: Vec<u32>, mut d: D) fails { Bad } {
+    let off = "0"
+    d.arr = Arr { ty: x.ty, base: "", el: x.el.clone() }
+    let line = pos_line(a.pos(e))
+    for j in 0..args.len() {
+        let q = args[j]
+        let free_end = x.open_end && j + 1 == args.len()
+        if a.k(q) == .Range {
+            let lo = if a.kid(q, 0) == 0 { x.lb[j].clone() } else { int_arg(a, mut g, a.kid(q, 0))? }
+            if a.kid(q, 1) == 0 && free_end { fail bad(a, q, "the upper bound of an assumed-size section must be given") }
+            let hi = ""
+            if a.kid(q, 1) == 0 {
+                hi = g.add(x.lb[j], x.ext[j])
+                hi = g.sub(hi, "1")
+            } else { hi = int_arg(a, mut g, a.kid(q, 1))? }
+            let st = if a.kid(q, 2) == 0 { "1" } else { int_arg(a, mut g, a.kid(q, 2))? }
+            if is_lit(st, 0) { fail bad(a, q, "section stride must not be zero") }
+            if a.kid(q, 0) == 0 && a.kid(q, 2) != 0 && lit(st) is .Some(s) && s < 0 {
+                fail bad(a, q, "a section with a negative stride needs an explicit lower bound")
+            }
+            let n = g.sub(hi, lo)
+            n = g.add(n, st)
+            if !is_lit(st, 1) { n = if is_lit(st, -1) { g.sub("0", n) } else { g.op("sdiv i64 $n, $st") } }
+            n = g.pos0(n)
+            let o = g.sub(lo, x.lb[j])
+            if g.checks && !free_end && !(a.kid(q, 0) == 0 && a.kid(q, 1) == 0) {
+                let m = g.sub(n, "1")
+                m = g.mul(m, st)
+                let last = g.add(o, m)
+                let z = g.op("icmp eq i64 $n, 0")
+                let p1 = g.op("icmp ult i64 $o, ${x.ext[j]}")
+                let p2 = g.op("icmp ult i64 $last, ${x.ext[j]}")
+                let p3 = g.op("and i1 $p1, $p2")
+                let ok = g.op("or i1 $z, $p3")
+                g.guard(ok, a.pos(e), "Array section out of bounds")
+            }
+            d.arr.lb.push("1")
+            d.arr.ext.push(n)
+            d.arr.st.push(g.mul(x.st[j], st))
+            off = g.add(off, g.mul(o, x.st[j]))
+        } else {
+            if ty_of(a, mut g, q)?.r != 0 { fail bad(a, q, "vector subscripts are only supported when reading a value") }
+            let i = int_arg(a, mut g, q)?
+            let o = g.sub(i, x.lb[j])
+            if g.checks && !free_end {
+                let ok = lit(o) is .Some(ov) && lit(x.ext[j]) is .Some(xv) && ov >= 0 && ov < xv
+                if !ok {
+                    let c = g.op("icmp ult i64 $o, ${x.ext[j]}")
+                    let l = g.lab("ok")
+                    let b = g.lab("bad")
+                    g.cbr(c, l, b)
+                    g.place(b)
+                    g.ln("call void @frt_oob($ST, i64 $line, i64 $i, i64 ${x.lb[j]}, i64 ${x.ext[j]})")
+                    g.ln("unreachable")
+                    g.f.term = true
+                    g.place(l)
+                }
+            }
+            off = g.add(off, g.mul(o, x.st[j]))
+        }
+    }
+    let p = g.gep(x.base, off)
+    d.addr = p.clone()
+    d.arr.base = p
+    d.len = x.el.clone()
+}
+
+// ---------------------------------------------------------------- arrays
+
+fn new_arr(mut g: Gen, ty: Ty, el: str, ext: Vec<str>) -> Arr {
+    let x = Arr { ty, base: "", el: el.clone() }
+    let st = el.clone()
+    for n in ext {
+        x.lb.push("1")
+        x.ext.push(n.clone())
+        x.st.push(st.clone())
+        st = g.mul(st, n)
+    }
+    x.base = g.temp(st)
+    x
+}
+
+/// Evaluates array leaves and scalar parts of `e` so `ev` can index into it.
+fn prep(a: Ast, mut g: Gen, e: u32) fails { Bad } {
+    if e == 0 { return }
+    let t = ty_of(a, mut g, e)?
+    if t.ty.b == .Proc { return }
+    if t.r == 0 {
+        let v = ev(a, mut g, e, [])?
+        g.f.vals.insert(e, v)
+        return
+    }
+    let _ = g.f.arrs.remove(e)
+    match a.k(e) {
+        .Un | .Par => { prep(a, mut g, a.kid(e, 0))?; return }
+        .Bin => {
+            prep(a, mut g, a.kid(e, 0))?
+            prep(a, mut g, a.kid(e, 1))?
+            return
+        }
+        .Call => {
+            let h = head(a, mut g, e)?
+            let deep = match h {
+                .Fun(p) | .Bound(p) => g.procs[p.to_u64()].elemental
+                .Intr => is_elemental(a.s(a.kid(e, 0)))
+                _ => false
+            }
+            if deep {
+                for x in a.rest(e, 1) { prep(a, mut g, if a.k(x) == .Kw { a.kid(x, 0) } else { x })? }
+                return
+            }
+        }
+        _ => ()
+    }
+    let x = arr(a, mut g, e)?
+    g.f.arrs.insert(e, x)
+}
+
+/// Extents of a prepared array expression.
+fn shape(a: Ast, mut g: Gen, e: u32) -> Vec<str> fails { Bad } {
+    if g.f.arrs.get_view(e) is .Some(x) { return x.ext.clone() }
+    for x in a.rest(e, if a.k(e) == .Call { 1 } else { 0 }) {
+        let y = if a.k(x) == .Kw { a.kid(x, 0) } else { x }
+        if ty_of(a, mut g, y)?.r > 0 { return shape(a, mut g, y)? }
+    }
+    fail bad(a, e, "cannot determine the shape of this expression")
+}
+
+/// Evaluates an array expression into contiguous temporary storage.
+fn materialize(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
+    let t = ty_of(a, mut g, e)?
+    prep(a, mut g, e)?
+    let ext = shape(a, mut g, e)?
+    let el = "${size_of(g, t.ty)}"
+    if t.ty.b == .Chr {
+        // Every element has the length of the first; evaluating it costs one extra element.
+        let zero: Vec<str> = []
+        for _ in 0..ext.len() { zero.push("0") }
+        el = if g.f.arrs.get_view(e) is .Some(x) { x.el.clone() } else { ev(a, mut g, e, zero)?.len }
+    }
+    let x = new_arr(mut g, t.ty, el, ext)
+    if t.ty.b == .Der && g.types[t.ty.d.to_u64()].owns { g.zero(x.base, g.mul(product(mut g, x), el)) }
+    let ix = g.open_loops(ext)
+    let v = ev(a, mut g, e, ix)?
+    let p = g.elem(x, ix)
+    g.store(t.ty, p, el, v)
+    g.close_loops(ext.len())
+    x
+}
+
+/// An array expression as an addressable view; only designators alias their variable.
+fn arr(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
+    let t = ty_of(a, mut g, e)?
+    match a.k(e) {
+        .Name | .Comp => des(a, mut g, e)?.arr
+        .Arr => ctor(a, mut g, e)?
+        .Call => match head(a, mut g, e)? {
+            .Data => {
+                for x in a.rest(e, 1) { if a.k(x) != .Range && ty_of(a, mut g, x)?.r > 0 { return gather(a, mut g, e)? } }
+                des(a, mut g, e)?.arr
+            }
+            .Fun(p) | .Bound(p) => {
+                if g.procs[p.to_u64()].elemental { return materialize(a, mut g, e)? }
+                let v = call(a, mut g, e, p, [])?
+                let x = g.read_desc(t.ty, v.v, t.r)
+                let n = g.mul(product(mut g, x), x.el)
+                g.f.used = true
+                x.base = g.op("call ptr @frt_adopt($ST, ptr ${x.base}, i64 $n)")
+                x
+            }
+            .Intr => if is_elemental(a.s(a.kid(e, 0))) { materialize(a, mut g, e)? } else { intr_arr(a, mut g, e)? }
+            .Ctor(_) => fail bad(a, e, "structure constructor is not an array")
+        }
+        _ => materialize(a, mut g, e)?
+    }
+}
+
+/// A reference with vector subscripts, read into a temporary.
+fn gather(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
+    let b = des(a, mut g, a.kid(e, 0))?.arr
+    let args = a.rest(e, 1)
+    let ext: Vec<str> = []
+    let views: Vec<Arr> = []
+    let lows: Vec<str> = []
+    let steps: Vec<str> = []
+    for j in 0..args.len() {
+        let q = args[j]
+        let v = no_arr(INT8)
+        let lo = "0"
+        let st = "1"
+        if a.k(q) == .Range {
+            lo = if a.kid(q, 0) == 0 { b.lb[j].clone() } else { int_arg(a, mut g, a.kid(q, 0))? }
+            let hi = g.sub(g.add(b.lb[j], b.ext[j]), "1")
+            if a.kid(q, 1) != 0 { hi = int_arg(a, mut g, a.kid(q, 1))? }
+            if a.kid(q, 2) != 0 { st = int_arg(a, mut g, a.kid(q, 2))? }
+            let n = g.add(g.sub(hi, lo), st)
+            if !is_lit(st, 1) { n = g.op("sdiv i64 $n, $st") }
+            ext.push(g.pos0(n))
+        } else if ty_of(a, mut g, q)?.r > 0 {
+            v = arr(a, mut g, q)?
+            ext.push(v.ext[0].clone())
+        } else { lo = int_arg(a, mut g, q)? }
+        views.push(v)
+        lows.push(lo)
+        steps.push(st)
+    }
+    let x = new_arr(mut g, b.ty, b.el, ext)
+    let ix = g.open_loops(ext)
+    let src: Vec<str> = []
+    let k: u64 = 0
+    for j in 0..args.len() {
+        let i = lows[j].clone()
+        if views[j].ext.len() > 0 {
+            let p = g.elem(views[j], [ix[k].clone()])
+            i = g.i64_of(g.load(views[j].ty, p, "0"))
+            k += 1
+        } else if a.k(args[j]) == .Range {
+            i = g.add(i, g.mul(ix[k], steps[j]))
+            k += 1
+        }
+        let o = g.sub(i, b.lb[j])
+        if g.checks {
+            let ok = g.op("icmp ult i64 $o, ${b.ext[j]}")
+            g.guard(ok, a.pos(e), "Vector subscript out of bounds")
+        }
+        src.push(o)
+    }
+    let v = g.load(b.ty, g.elem(b, src), b.el)
+    g.store(b.ty, g.elem(x, ix), b.el, v)
+    g.close_loops(ext.len())
+    x
+}
+
+/// Array constructor: one pass counts the items when that is not static, a second stores them.
+fn ctor(a: Ast, mut g: Gen, e: u32) -> Arr fails { Bad } {
+    let t = ty_of(a, mut g, e)?.ty
+    let items = a.rest(e, 1)
+    let plain = true
+    for x in items { if a.k(x) == .ImpDo || ty_of(a, mut g, x)?.r > 0 { plain = false } }
+    let el = "${size_of(g, t)}"
+    if t.b == .Chr {
+        let sp = a.kid(e, 0)
+        if sp != 0 { el = if a.kid(sp, 1) == 0 { "1" } else { int_arg(a, mut g, a.kid(sp, 1))? } }
+        else if a.k(items[0]) == .ImpDo { fail bad(a, e, "character array constructor with an implied DO needs a type and length") }
+        else if ty_of(a, mut g, items[0])?.r > 0 { el = arr(a, mut g, items[0])?.el }
+        else { el = ev(a, mut g, items[0], [])?.len }
+    }
+    let n = "${items.len()}"
+    let k = g.slot("i64")
+    if !plain {
+        g.ln("store i64 0, ptr $k")
+        for x in items { ctor_item(a, mut g, x, t, el, k, "")? }
+        n = g.op("load i64, ptr $k")
+    }
+    let x = new_arr(mut g, t, el, [n.clone()])
+    if t.b == .Der && g.types[t.d.to_u64()].owns { g.zero(x.base, g.mul(n, el)) }
+    if plain {
+        for j in 0..items.len() {
+            let v = ev(a, mut g, items[j], [])?
+            let w = convert(a, mut g, v, t, items[j])?
+            let p = g.gep(x.base, g.mul("$j", el))
+            g.store(t, p, el, w)
+        }
+    } else {
+        g.ln("store i64 0, ptr $k")
+        for y in items { ctor_item(a, mut g, y, t, el, k, x.base)? }
+    }
+    x
+}
+/// Counts one constructor item into slot `k`, or also stores it when `base` is given.
+fn ctor_item(a: Ast, mut g: Gen, x: u32, t: Ty, el: str, k: str, base: str) fails { Bad } {
+    if a.k(x) == .ImpDo {
+        let save = g.sc
+        g.sc = g.scope(save, g.f.proc)
+        let vt = ty_of(a, mut g, a.kid(x, 0))?.ty
+        let slot = g.slot(lt(vt))
+        let _ = g.define(g.sc, Sym { name: a.s(a.kid(x, 0)), kind: .Var, ty: vt, live: true, at: Stor { addr: slot.clone() }, pos: 1 })
+        let l = do_open(a, mut g, slot, vt, a.kid(x, 1), a.kid(x, 2), a.kid(x, 3))?
+        for y in a.rest(x, 4) { ctor_item(a, mut g, y, t, el, k, base)? }
+        do_close(mut g, l)
+        g.sc = save
+        return
+    }
+    let c = ""
+    if ty_of(a, mut g, x)?.r > 0 {
+        prep(a, mut g, x)?
+        let ext = shape(a, mut g, x)?
+        if base == "" {
+            let n = "1"
+            for q in ext { n = g.mul(n, q) }
+            c = g.op("load i64, ptr $k")
+            c = g.add(c, n)
+            g.ln("store i64 $c, ptr $k")
+            return
+        }
+        let ix = g.open_loops(ext)
+        ctor_store(a, mut g, x, t, el, k, base, ix)?
+        g.close_loops(ext.len())
+        return
+    }
+    if base != "" { return ctor_store(a, mut g, x, t, el, k, base, [])? }
+    c = g.op("load i64, ptr $k")
+    c = g.add(c, "1")
+    g.ln("store i64 $c, ptr $k")
+}
+fn ctor_store(a: Ast, mut g: Gen, x: u32, t: Ty, el: str, k: str, base: str, ix: Vec<str>) fails { Bad } {
+    let v = ev(a, mut g, x, ix)?
+    let w = convert(a, mut g, v, t, x)?
+    let c = g.op("load i64, ptr $k")
+    let p = g.gep(base, g.mul(c, el))
+    g.store(t, p, el, w)
+    let d = g.add(c, "1")
+    g.ln("store i64 $d, ptr $k")
+}
+
+/// A counted loop over an integer variable, with the trip count fixed on entry.
+pub struct DoL { head: str, exit: str, latch: str, cnt: str, addr: str, step: str, ty: Ty }
+
+fn do_open(a: Ast, mut g: Gen, addr: str, ty: Ty, lo: u32, hi: u32, st: u32) -> DoL fails { Bad } {
+    for x in [lo, hi, st] {
+        if x != 0 && ty_of(a, mut g, x)?.ty.b != .Int { fail bad(a, x, "DO bounds must be INTEGER") }
+    }
+    let l = ev(a, mut g, lo, [])?
+    let h = int_arg(a, mut g, hi)?
+    let s = if st == 0 { "1" } else { int_arg(a, mut g, st)? }
+    if is_lit(s, 0) { fail bad(a, st, "DO step must not be zero") }
+    if !(lit(s) is .Some(_)) {
+        let ok = g.op("icmp ne i64 $s, 0")
+        g.guard(ok, a.pos(st), "DO step expression is zero")
+    }
+    let w = convert(a, mut g, l, ty, lo)?
+    g.store(ty, addr, "0", w)
+    let n = g.sub(h, g.i64_of(l))
+    n = g.add(n, s)
+    if !is_lit(s, 1) { n = if is_lit(s, -1) { g.sub("0", n) } else { g.op("sdiv i64 $n, $s") } }
+    let c = g.slot("i64")
+    g.ln("store i64 $n, ptr $c")
+    let d = DoL { head: g.lab("dh"), exit: g.lab("dx"), latch: g.lab("dl"), cnt: c, addr: addr.clone(), step: s, ty }
+    g.place(d.head)
+    let k = g.op("load i64, ptr ${d.cnt}")
+    let t = g.op("icmp sgt i64 $k, 0")
+    let b = g.lab("db")
+    g.cbr(t, b, d.exit)
+    g.place(b)
+    d
+}
+fn do_close(mut g: Gen, d: DoL) {
+    g.place(d.latch)
+    let l = lt(d.ty)
+    let v = g.load(d.ty, d.addr, "0")
+    let s = d.step.clone()
+    if l != "i64" && !(lit(s) is .Some(_)) { s = g.op("trunc i64 $s to $l") }
+    let w = g.op("add nsw $l ${v.v}, $s")
+    g.store(d.ty, d.addr, "0", Val { ty: d.ty, v: w })
+    let k = g.op("load i64, ptr ${d.cnt}")
+    let m = g.op("sub nsw i64 $k, 1")
+    g.ln("store i64 $m, ptr ${d.cnt}")
+    g.br(d.head)
+    g.place(d.exit)
+}
+
+// ---------------------------------------------------------------- scalar evaluation
+
+fn ev(a: Ast, mut g: Gen, e: u32, ix: Vec<str>) -> Val fails { Bad } {
+    if ix.len() > 0 {
+        if ty_of(a, mut g, e)?.r == 0 {
+            if g.f.vals.get_cloned(e) is .Some(v) { return v }
+        } else if g.f.arrs.get_cloned(e) is .Some(x) {
+            let p = g.elem(x, ix)
+            return g.load(x.ty, p, x.el)
+        }
+    }
+    let t = ty_of(a, mut g, e)?
+    if t.r > 0 && ix.len() == 0 { fail bad(a, e, "expected a scalar, found an array of rank ${t.r}") }
+    if t.ty.b == .Int && ix.len() == 0 && a.k(e) != .Call && cint(a, mut g, e)? is .Some(n) { return Val { ty: t.ty, v: "$n" } }
+    match a.k(e) {
+        .Int => fail bad(a, e, "integer constant too big for its kind")
+        .Real => {
+            let (s, _) = split_kind(a, mut g, e)?
+            let x = std.num.parse_f64(s.replace("d", "e")) catch { _ => fail bad(a, e, "invalid real constant") }
+            Val { ty: t.ty, v: real_lit(x, t.ty.k) }
+        }
+        .Str => {
+            let (p, n) = g.text(a.s(e))
+            Val { ty: CHR, v: p, len: "$n" }
+        }
+        .Log => Val { ty: LOG4, v: if a.s(e) == ".true." { "true" } else { "false" } }
+        .Cplx => {
+            let k = real_of(t.ty)
+            let x = ev(a, mut g, a.kid(e, 0), [])?
+            let y = ev(a, mut g, a.kid(e, 1), [])?
+            let re = convert(a, mut g, x, k, e)?
+            let im = convert(a, mut g, y, k, e)?
+            Val { ty: t.ty, v: g.cplx(t.ty, re.v, im.v) }
+        }
+        .Par => ev(a, mut g, a.kid(e, 0), ix)?
+        .Un => {
+            let v = ev(a, mut g, a.kid(e, 0), ix)?
+            match a.s(e) {
+                "-" => {
+                    let l = lt(t.ty)
+                    match t.ty.b {
+                        .Int => Val { ty: t.ty, v: g.op("sub $l 0, ${v.v}") }
+                        .Real => Val { ty: t.ty, v: g.op("fneg $l ${v.v}") }
+                        _ => {
+                            let z = Val { ty: t.ty, v: g.cplx(t.ty, real_lit(0.0, t.ty.k), real_lit(0.0, t.ty.k)) }
+                            Val { ty: t.ty, v: g.cpx_op("-", t.ty, z.v, v.v) }
+                        }
+                    }
+                }
+                ".not." => Val { ty: t.ty, v: g.op("xor i1 ${v.v}, true") }
+                _ => v
+            }
+        }
+        .Bin => {
+            let op = a.s(e)
+            if op == ".and." || op == ".or." {
+                // Short-circuit, so a bounds test can protect a reference to its right.
+                let x = ev(a, mut g, a.kid(e, 0), ix)?
+                let s = g.slot("i1")
+                g.ln("store i1 ${x.v}, ptr $s")
+                let more = g.lab("sc")
+                let done = g.lab("sx")
+                if op == ".and." { g.cbr(x.v, more, done) } else { g.cbr(x.v, done, more) }
+                g.place(more)
+                let y = ev(a, mut g, a.kid(e, 1), ix)?
+                g.ln("store i1 ${y.v}, ptr $s")
+                g.place(done)
+                return Val { ty: t.ty, v: g.op("load i1, ptr $s") }
+            }
+            let x = ev(a, mut g, a.kid(e, 0), ix)?
+            let y = ev(a, mut g, a.kid(e, 1), ix)?
+            binop(a, mut g, e, x, y)?
+        }
+        .Name => {
+            let i = Gen.var(a, mut g, e)?
+            let s = g.syms[i.to_u64()].clone()
+            if s.kind != .Var { fail bad(a, e, "procedure '${s.name}' used as a value (missing argument list?)") }
+            if s.param && s.rank == 0 && s.ty.b != .Der {
+                if s.ty.b == .Chr && cstr(a, mut g, e)? is .Some(c) {
+                    let (p, n) = g.text(c)
+                    return Val { ty: CHR, v: p, len: "$n" }
+                }
+                if s.ty.b != .Chr {
+                    let save = g.sc
+                    g.sc = s.scope
+                    let v = ev(a, mut g, s.init, [])?
+                    let w = convert(a, mut g, v, s.ty, s.init)?
+                    g.sc = save
+                    return w
+                }
+            }
+            let d = des(a, mut g, e)?
+            g.load(d.ty, d.addr, d.len)
+        }
+        .Comp => {
+            let d = des(a, mut g, e)?
+            g.load(d.ty, d.addr, d.len)
+        }
+        .Call => match head(a, mut g, e)? {
+            .Data => {
+                let d = des(a, mut g, e)?
+                g.load(d.ty, d.addr, d.len)
+            }
+            .Fun(p) | .Bound(p) => call(a, mut g, e, p, ix)?
+            .Intr => intr(a, mut g, e, ix)?
+            .Ctor(d) => structure(a, mut g, e, d)?
+        }
+        _ => fail bad(a, e, "expected a scalar expression")
+    }
+}
+
+/// Structure constructor `t(a, b, name=c)`.
+fn structure(a: Ast, mut g: Gen, e: u32, d: u32) -> Val fails { Bad } {
+    let dt = g.types[d.to_u64()].clone()
+    let p = g.slot("[${if dt.size == 0 { 1 } else { dt.size }} x i8]")
+    init_der(a, mut g, d, p)?
+    let used: u64 = 0
+    let j: u64 = 0
+    for f in dt.fields {
+        if dt.parent != 0 && f.name == g.types[dt.parent.to_u64()].name { continue }
+        let x = iarg(a, e, j, f.name)
+        j += 1
+        if x == 0 {
+            if f.init == 0 && !f.alloc && !f.ptr { fail bad(a, e, "no value for component '${f.name}' in structure constructor") }
+            continue
+        }
+        used += 1
+        let q = g.gep(p, "${f.off}")
+        if f.ptr {
+            if a.k(x) == .Call && a.k(a.kid(x, 0)) == .Name && a.s(a.kid(x, 0)) == "null" { continue }
+            let y = des(a, mut g, x)?
+            if f.rank > 0 { g.set_desc(q, y.arr) } else { g.ln("store ptr ${y.addr}, ptr $q$DESC") }
+        } else if f.alloc {
+            let r = D { ty: f.ty, r: f.rank, arr: no_arr(f.ty), alloc: true, colon: f.len < 0, slot: q.clone(), len: "${f.len}" }
+            assign_alloc(a, mut g, r, x)?
+        } else if f.rank > 0 {
+            fill(a, mut g, field_arr(g, f, q), x, "${f.len}")?
+        } else {
+            let v = ev(a, mut g, x, [])?
+            let w = convert(a, mut g, v, f.ty, x)?
+            g.store(f.ty, q, "${f.len}", w)
+        }
+    }
+    if used != a.n[e.to_u64()].kids.len() - 1 { fail bad(a, e, "too many or unknown components in structure constructor for '${dt.name}'") }
+    Val { ty: Ty { b: .Der, k: 0, d }, v: p }
+}
+
+/// Deep copy for types owning allocatable components, plain bytes otherwise.
+fn Gen.copy_der(mut g: Gen, t: Ty, d: str, s: str) {
+    let dt = g.types[t.d.to_u64()].clone()
+    if !dt.owns {
+        if dt.size > 0 { g.memcpy(d, s, "${dt.size}") }
+        return
+    }
+    let nm = "@copy.${t.d}"
+    g.ln("call void $nm(ptr $d, ptr $s)")
+    if g.strs.contains(nm) { return }
+    g.strs.insert(nm.clone(), "")
+    let saved = std.mem.replace(mut g.f, Fn.new(0))
+    let same = g.op("icmp eq ptr %d, %s")
+    let go = g.lab("go")
+    g.cbr(same, "ret", go)
+    g.place(go)
+    // Save the owned slots of the destination, copy the bytes, then rebuild each owned component.
+    let old = g.slot("[${dt.size} x i8]")
+    g.memcpy(old, "%d", "${dt.size}")
+    g.memcpy("%d", "%s", "${dt.size}")
+    let par = if dt.parent != 0 { g.types[dt.parent.to_u64()].name.clone() } else { "" }
+    for f in dt.fields {
+        if f.name == par && par != "" { continue }
+        let o = g.gep(old, "${f.off}")
+        let q = g.gep("%d", "${f.off}")
+        let p = g.gep("%s", "${f.off}")
+        if f.alloc {
+            let was = g.op("load ptr, ptr $o$DESC")
+            g.ln("call void @free(ptr $was)")
+            let src = g.op("load ptr, ptr $p$DESC")
+            let null = g.op("icmp eq ptr $src, null")
+            let has = g.lab("has")
+            let next = g.lab("next")
+            g.cbr(null, next, has)
+            g.place(has)
+            let n = "${size_of(g, f.ty)}"
+            let x = no_arr(f.ty)
+            if f.rank > 0 {
+                x = g.read_desc(f.ty, p, f.rank)
+                n = g.mul(product(mut g, x), x.el)
+            } else if f.ty.b == .Chr { n = if f.len < 0 { g.word(p, 8) } else { "${f.len}" } }
+            let m = g.op("call ptr @calloc(i64 1, i64 ${g.add(n, "1")})")
+            g.ln("store ptr $m, ptr $q$DESC")
+            if f.ty.b == .Der && g.types[f.ty.d.to_u64()].owns {
+                if f.rank > 0 {
+                    let y = Arr { ty: x.ty, base: m, el: x.el.clone(), lb: x.lb.clone(), ext: x.ext.clone(), st: x.st.clone() }
+                    let ix = g.open_loops(x.ext)
+                    g.copy_der(f.ty, g.elem(y, ix), g.elem(x, ix))
+                    g.close_loops(x.ext.len())
+                } else { g.copy_der(f.ty, m, src) }
+            } else { g.memcpy(m, src, n) }
+            g.place(next)
+        } else if f.ty.b == .Der && g.types[f.ty.d.to_u64()].owns && !f.ptr {
+            let x = field_arr(g, f, q)
+            let y = field_arr(g, f, p)
+            let z = field_arr(g, f, o)
+            let ix = g.open_loops(x.ext)
+            let to = g.elem(x, ix)
+            // Restore the old bytes so the nested copy frees what they own.
+            g.memcpy(to, g.elem(z, ix), "${size_of(g, f.ty)}")
+            g.copy_der(f.ty, to, g.elem(y, ix))
+            g.close_loops(x.ext.len())
+        }
+    }
+    g.place("ret")
+    let f = std.mem.replace(mut g.f, move saved)
+    g.out.push_str("define internal void $nm(ptr %d, ptr %s) {\nentry:\n")
+    g.out.push_bytes(f.ents.view_of())
+    g.out.push_str("  br label %start\nstart:\n")
+    g.out.push_bytes(f.body.view_of())
+    g.out.push_str("  ret void\n}\n")
+}
+
+// ---------------------------------------------------------------- calls
+
+/// The code address and host frame of the procedure `p` named by node `b`.
+fn callee(a: Ast, mut g: Gen, b: u32, p: u32) -> (str, str) fails { Bad } {
+    if a.k(b) == .Name {
+        let i = g.find(a.s(b))
+        if i != 0 && g.syms[i.to_u64()].kind == .Var && g.syms[i.to_u64()].external && g.syms[i.to_u64()].dummy {
+            let s = stor(a, mut g, i)?
+            return (s.addr, s.len)
+        }
+    }
+    let q = p
+    if !g.procs[p.to_u64()].body {
+        q = g.externals.get(g.procs[p.to_u64()].name) ?? 0
+        if q == 0 { fail bad(a, b, "procedure '${g.procs[p.to_u64()].name}' is declared but not defined") }
+    }
+    let h = g.procs[q.to_u64()].host
+    (g.procs[q.to_u64()].link.clone(), if h == 0 { "null" } else if h == g.f.proc { "%frame" } else { "%host" })
+}
+
+struct Unpack { d: str, p: str, r: u32 }
+
+/// Calls procedure `p` for node `e`. Array results come back as a descriptor address.
+fn call(a: Ast, mut g: Gen, e: u32, p0: u32, ix: Vec<str>) -> Val fails { Bad } {
+    let p = p0
+    // An interface or EXTERNAL name stands for the definition when there is one.
+    let b = a.kid(e, 0)
+    let (fun, host) = callee(a, mut g, b, p)?
+    if !g.procs[p.to_u64()].body && fun.starts_with("@") { p = g.externals.get(g.procs[p.to_u64()].name) ?? p }
+    let pr = g.procs[p.to_u64()].clone()
+    let nargs = a.n[e.to_u64()].kids.len() - 1
+    let self_: u32 = 0
+    let bound = head(a, mut g, e)?
+    if bound is .Bound(_) { self_ = a.kid(b, 0) }
+    let text = "ptr $host"
+    let post: Vec<Unpack> = []
+    let ret = g.ret(p)
+    let out = ""
+    if ret_type(g, p) == "void" && ret.ty.b != .None {
+        let n: u64 = if ret.r > 0 { 16 + 24 * ret.r.to_u64() } else if ret.ty.b == .Der { size_of(g, ret.ty) } else { 16 }
+        out = g.slot("[${if n == 0 { 1 } else { n }} x i8]")
+        text.push(", ptr $out")
+    }
+    if pr.implicit {
+        for x in a.rest(e, 1) {
+            let t = ty_of(a, mut g, x)?
+            let s = Sym { name: "argument", kind: .Var, ty: t.ty, rank: t.r, external: t.ty.b == .Proc }
+            text.push(", ${arg(a, mut g, s, x, ix, mut post, false)?}")
+        }
+    } else {
+        let used: u64 = 0
+        for j in 0..pr.args.len() {
+            let s = g.syms[pr.args[j].to_u64()].clone()
+            let x: u32 = 0
+            if self_ != 0 { x = if j == 0 { self_ } else { iarg(a, e, j - 1, s.name) } } else { x = iarg(a, e, j, s.name) }
+            if x == 0 {
+                if !s.opt { fail bad(a, e, "missing actual argument for '${s.name}' in call to '${pr.name}'") }
+                text.push(if s.external { ", ptr null, ptr null" } else if s.ty.b == .Chr && s.rank == 0 { ", ptr null, i64 0" } else { ", ptr null" })
+                continue
+            }
+            if !(self_ != 0 && j == 0) { used += 1 }
+            let shape_ = s.rank > 0 && !s.alloc && !s.ptr && a.s(a.kid(s.dims, 0)) == ":"
+            text.push(", ${arg(a, mut g, s, x, ix, mut post, shape_)?}")
+        }
+        if used != nargs { fail bad(a, e, "too many or unknown arguments in call to '${pr.name}'") }
+    }
+    let rty = ret_type(g, p)
+    let r = Val { ty: ret.ty, v: out.clone() }
+    if rty == "void" { g.ln("call void $fun($text)") } else { r.v = g.op("call $rty $fun($text)") }
+    for u in post { g.ln("call void @frt_unpack($ST, ptr ${u.d}, i64 ${u.r}, ptr ${u.p})") }
+    if rty == "void" && ret.r == 0 && ret.ty.b == .Chr {
+        let q = g.op("load ptr, ptr $out$DESC")
+        r.len = g.word(out, 8)
+        g.f.used = true
+        r.v = g.op("call ptr @frt_adopt($ST, ptr $q, i64 ${r.len})")
+    } else if rty == "ptr" {
+        r = g.load(ret.ty, r.v, "0")
+    }
+    r
+}
+
+fn arg(a: Ast, mut g: Gen, s: Sym, x: u32, ix: Vec<str>, mut post: Vec<Unpack>, assumed: bool) -> str fails { Bad } {
+    if s.external {
+        if a.k(x) != .Name || ty_of(a, mut g, x)?.ty.b != .Proc { fail bad(a, x, "argument '${s.name}' must be a procedure") }
+        let i = g.find(a.s(x))
+        let p = if i == 0 { g.externals.get(a.s(x)) ?? 0 } else { g.syms[i.to_u64()].ix }
+        if i != 0 && g.syms[i.to_u64()].kind == .Generic { fail bad(a, x, "a generic name cannot be an actual argument") }
+        let (f, h) = callee(a, mut g, x, p)?
+        return "ptr $f, ptr $h"
+    }
+    let t = ty_of(a, mut g, x)?
+    if t.ty != s.ty {
+        let why = if t.ty.b == .Der && s.class { " (polymorphic arguments are not supported)" } else { "" }
+        fail bad(a, x, "type mismatch in argument '${s.name}': passed ${g.ty_name(t.ty)} to ${g.ty_name(s.ty)}$why")
+    }
+    let dz = is_designator(a, mut g, x)?
+    if s.out || s.inout {
+        let i = root(a, g, x)
+        if !dz || (i != 0 && !definable(g, i)) { fail bad(a, x, "actual argument for '${s.name}' must be definable (INTENT(${if s.out { "OUT" } else { "INOUT" }}))") }
+    }
+    if s.alloc || s.ptr {
+        if !dz { fail bad(a, x, "actual argument for '${s.name}' must be ${if s.alloc { "ALLOCATABLE" } else { "a POINTER" }}") }
+        if t.r != s.rank { fail bad(a, x, "rank mismatch in argument '${s.name}' (rank ${s.rank} and rank ${t.r})") }
+        let d = des(a, mut g, x)?
+        if (s.alloc && !d.alloc) || (s.ptr && !d.ptr) { fail bad(a, x, "actual argument for '${s.name}' must be ${if s.alloc { "ALLOCATABLE" } else { "a POINTER" }}") }
+        return if s.ty.b == .Chr && s.rank == 0 { "ptr ${d.slot}, i64 ${d.len}" } else { "ptr ${d.slot}" }
+    }
+    if s.rank == 0 {
+        if t.r > 0 && ix.len() == 0 { fail bad(a, x, "rank mismatch in argument '${s.name}' (scalar and rank ${t.r})") }
+        if dz && ix.len() == 0 {
+            let i = root(a, g, x)
+            if i == 0 || !g.syms[i.to_u64()].param {
+                let d = des(a, mut g, x)?
+                return if s.ty.b == .Chr { "ptr ${d.addr}, i64 ${d.len}" } else { "ptr ${d.addr}" }
+            }
+        }
+        if ix.len() > 0 && t.r > 0 && g.f.arrs.get_cloned(x) is .Some(y) {
+            let p = g.elem(y, ix)
+            return if s.ty.b == .Chr { "ptr $p, i64 ${y.el}" } else { "ptr $p" }
+        }
+        let v = ev(a, mut g, x, ix)?
+        if s.ty.b == .Chr { return "ptr ${v.v}, i64 ${v.len}" }
+        if s.ty.b == .Der { return "ptr ${v.v}" }
+        let q = g.slot(lt(s.ty))
+        g.store(s.ty, q, "0", v)
+        return "ptr $q"
+    }
+    if t.r == 0 {
+        // Sequence association: an element stands for the array from there on.
+        let on = dz && a.k(x) == .Call && ty_of(a, mut g, a.kid(x, 0))?.r > 0
+        if assumed || !(on || (dz && s.ty.b == .Chr)) { fail bad(a, x, "rank mismatch in argument '${s.name}' (rank ${s.rank} and scalar)") }
+        let d = des(a, mut g, x)?
+        return "ptr ${g.desc(Arr { ty: s.ty, base: d.addr, el: d.len })}"
+    }
+    if assumed && t.r != s.rank { fail bad(a, x, "rank mismatch in argument '${s.name}' (rank ${s.rank} and rank ${t.r})") }
+    let y = arr(a, mut g, x)?
+    let d = g.desc(y)
+    if !assumed && s.dims != 0 && dz && !contiguous(a, g, x) {
+        g.f.used = true
+        let p = g.op("call ptr @frt_pack($ST, ptr $d, i64 ${t.r})")
+        if !s.ro { post.push(Unpack { d: d.clone(), p: p.clone(), r: t.r }) }
+        y.base = p
+        d = g.desc(y)
+    }
+    if s.opt && a.k(x) == .Name {
+        let i = g.find(a.s(x))
+        if i != 0 && g.syms[i.to_u64()].opt && g.scopes[g.syms[i.to_u64()].scope.to_u64()].proc == g.f.proc {
+            let c = g.op("icmp eq ptr %a${arg_index(g, i)}, null")
+            d = g.op("select i1 $c, ptr null, ptr $d")
+        }
+    }
+    "ptr $d"
+}
+fn definable(g: Gen, i: u32) -> bool { !g.syms[i.to_u64()].ro || g.syms[i.to_u64()].ptr }
+
+/// Whether a designator is known at compile time to be contiguous.
+fn contiguous(a: Ast, g: Gen, x: u32) -> bool {
+    if a.k(x) != .Name { return false }
+    let i = g.find(a.s(x))
+    if i == 0 { return false }
+    let s = g.syms[i.to_u64()].clone()
+    s.alloc || (!s.ptr && !(s.dummy && a.s(a.kid(s.dims, 0)) == ":"))
+}

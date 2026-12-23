@@ -1,0 +1,4 @@
+Workspace {
+    members: ["bfc", "frt"]
+    toolchain: "0.0.21"
+}

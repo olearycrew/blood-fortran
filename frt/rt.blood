@@ -1,0 +1,694 @@
+/// Runtime for compiled Fortran programs. Generated code owns one block of `u64` slots and passes it
+/// to every call as `st`; there are no other globals. Addresses cross the C ABI as `u64`.
+namespace frt
+
+extern service C {
+    fn strfromd(mut out: [u8], fmt: std.ffi.CStr, x: f64) -> i32 = "strfromd"
+    fn strtod(s: u64, end: u64) -> f64 = "strtod"
+    fn fwrite(p: u64, sz: u64, n: u64, f: u64) -> u64 = "fwrite"
+    fn fflush(f: u64) -> i32 = "fflush"
+    fn getc(f: u64) -> i32 = "getc"
+    fn fopen(name: u64, mode: std.ffi.CStr) -> u64 = "fopen"
+    fn fclose(f: u64) -> i32 = "fclose"
+    fn rewind(f: u64) = "rewind"
+    fn remove(name: u64) -> i32 = "remove"
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn realloc(p: u64, n: u64) -> u64 = "realloc"
+    fn free(p: u64) = "free"
+    fn exit(code: i32) = "exit"
+    fn memcpy(d: u64, s: u64, n: u64) -> u64 = "memcpy"
+    fn memmove(d: u64, s: u64, n: u64) -> u64 = "memmove"
+    fn memset(d: u64, c: i32, n: u64) -> u64 = "memset"
+    fn clock() -> i64 = "clock"
+    fn clock_gettime(id: i32, ts: u64) -> i32 = "clock_gettime"
+    fn strlen(p: u64) -> u64 = "strlen"
+}
+
+/// The embedding runtime every Blood static library carries.
+extern service Embed {
+    fn last_trap() -> i32 = "blood_last_trap_code"
+}
+
+// Slots of `st`.
+const TOP: u64 = 0 // temp arena: next free byte, end of chunk, chunk address
+const END: u64 = 1
+const CHUNK: u64 = 2
+const OUT: u64 = 3
+const IN: u64 = 4
+const ERR: u64 = 5
+const FMTD: u64 = 6 // 1 when the transfer has a format
+const REC: u64 = 7 // record buffer, capacity, length, position
+const CAP: u64 = 8
+const LEN: u64 = 9
+const POS: u64 = 10
+const FILE: u64 = 11 // 0 for an internal unit
+const ADV: u64 = 12
+const IPTR: u64 = 13 // internal unit: next record, record length, records left
+const ILEN: u64 = 14
+const ICNT: u64 = 15
+const LAST: u64 = 16 // previous list item: 0 none, 1 other, 2 character
+const FMT: u64 = 17
+const FLEN: u64 = 18
+const FPOS: u64 = 19
+const DEPTH: u64 = 20
+const GROUPS: u64 = 21 // 16 pairs of (start, passes left)
+const REP: u64 = 53
+const EC: u64 = 54 // current edit descriptor: letter, w, d, e
+const EW: u64 = 55
+const ED: u64 = 56
+const EE: u64 = 57
+const SCALE: u64 = 58
+const PLUS: u64 = 59
+const WANT_STAT: u64 = 60
+const STAT: u64 = 61
+const ITEM: u64 = 62
+const LINE: u64 = 63
+const REVERT: u64 = 64
+const USED: u64 = 65 // data edits consumed since the last reversion
+const RNG: u64 = 66
+const ARGC: u64 = 67
+const ARGV: u64 = 68
+const DONE: u64 = 69 // list read hit '/'
+const UNITS: u64 = 70 // units 0-99
+const ACTIVE: u64 = 170 // a transfer is in progress
+const OUTER: u64 = 171 // saved state of the transfers this one interrupts
+const NONE: u64 = 0xffffffffffffffff
+
+priv fn peek(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
+priv fn poke(a: u64, c: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(c) }
+priv fn load(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+priv fn store(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+/// The address of a Blood buffer, valid while `b` is not touched.
+priv fn emit(f: u64, s: [u8]) needs { C, std.Unsafe } {
+    let p = C.malloc(s.len() + 1)
+    for i in 0..s.len() { poke(p + i, s[i]) }
+    let _ = C.fwrite(p, 1, s.len(), f)
+    C.free(p)
+}
+
+// ---------------------------------------------------------------- lifecycle and errors
+
+@export("frt_init") pub fn init(mut st: [u64], out: u64, inp: u64, err: u64, argc: i32, argv: u64) {
+    st[OUT] = out
+    st[IN] = inp
+    st[ERR] = err
+    st[ARGC] = argc.to_u64()
+    st[ARGV] = argv
+    st[RNG] = 0x9e3779b97f4a7c15
+    st[UNITS] = err
+    st[UNITS + 5] = inp
+    st[UNITS + 6] = out
+}
+
+priv fn die(st: [u64], msg: str) needs { C, std.Unsafe } {
+    let _ = C.fflush(st[OUT])
+    if st[LINE] != 0 { emit(st[ERR], "At line ${st[LINE]}\n") }
+    emit(st[ERR], "Fortran runtime error: $msg\n")
+    C.exit(2)
+}
+
+@export("frt_die") pub fn die_at(mut st: [u64], line: u64, msg: [u8]) {
+    provide { C, std.Unsafe } {
+        st[LINE] = line
+        die(st, std.text.from_utf8_lossy(msg))
+    }
+}
+
+@export("frt_flush") pub fn flush(st: [u64]) {
+    provide { C } { let _ = C.fflush(st[OUT]) }
+}
+@export("frt_exit") pub fn exit(st: [u64], code: i64) {
+    provide { C } {
+        let _ = C.fflush(st[OUT])
+        C.exit(code.to_i32())
+    }
+}
+/// Normal end of the program. A trap inside this library is a bug in it, never silent.
+@export("frt_finish") pub fn finish(st: [u64]) {
+    provide { C, Embed, std.Unsafe } {
+        let _ = C.fflush(st[OUT])
+        if Embed.last_trap() != 0 {
+            emit(st[ERR], "bfc runtime error: internal trap ${Embed.last_trap()}\n")
+            C.exit(70)
+        }
+    }
+}
+
+@export("frt_oob") pub fn oob(mut st: [u64], line: u64, idx: i64, lo: i64, ext: i64) {
+    provide { C, std.Unsafe } {
+        st[LINE] = line
+        die(st, "Index '$idx' outside of array bounds $lo:${lo + ext - 1}")
+    }
+}
+
+@export("frt_stop") pub fn stop(st: [u64], error: i32, has: i32, code: i64, msg: [u8]) {
+    provide { C, std.Unsafe } {
+        let _ = C.fflush(st[OUT])
+        let word = if error != 0 { "ERROR STOP" } else { "STOP" }
+        if has == 1 { emit(st[ERR], "$word $code\n") }
+        if has == 2 { emit(st[ERR], "$word ${std.text.from_utf8_lossy(msg)}\n") }
+        if has == 0 && error != 0 { emit(st[ERR], "$word\n") }
+        C.exit(if has == 1 { code.to_i32() } else { error })
+    }
+}
+
+// ---------------------------------------------------------------- temporary arena
+
+@export("frt_mark") pub fn mark(st: [u64]) -> u64 { st[TOP] }
+
+@export("frt_tmp") pub fn tmp(mut st: [u64], want: i64) -> u64 {
+    provide { C, std.Unsafe } { tmp_(mut st, want) }
+}
+priv fn tmp_(mut st: [u64], want: i64) -> u64 needs { C, std.Unsafe } {
+    let n = if want < 0 { 0 } else { (want.to_u64() + 31) & 0xfffffffffffffff0 }
+    if st[TOP] + n > st[END] || st[TOP] == 0 {
+        let size = if n + 32 > 1048576 { n + 32 } else { 1048576 }
+        let c = C.malloc(size)
+        if c == 0 { die(st, "out of memory") }
+        store(c, st[CHUNK])
+        store(c + 8, st[END])
+        store(c + 16, st[TOP])
+        st[CHUNK] = c
+        st[TOP] = c + 32
+        st[END] = c + size
+    }
+    let p = st[TOP]
+    st[TOP] += n
+    p
+}
+
+@export("frt_release") pub fn release(mut st: [u64], m: u64) {
+    provide { C, std.Unsafe } {
+        while st[CHUNK] != 0 && (m < st[CHUNK] || m > st[END]) {
+            let c = st[CHUNK]
+            st[CHUNK] = load(c)
+            st[END] = load(c + 8)
+            C.free(c)
+        }
+        st[TOP] = m
+    }
+}
+
+/// Copies `n` bytes of malloc'd storage into the arena and frees the original.
+@export("frt_adopt") pub fn adopt(mut st: [u64], p: u64, n: i64) -> u64 {
+    provide { C, std.Unsafe } {
+        let q = tmp_(mut st, n)
+        if n > 0 { let _ = C.memcpy(q, p, n.to_u64()) }
+        C.free(p)
+        q
+    }
+}
+
+// ---------------------------------------------------------------- character helpers
+
+@export("frt_assign") pub fn assign(d: u64, dl: i64, s: u64, sl: i64) {
+    provide { C } { assign_(d, dl, s, sl) }
+}
+priv fn assign_(d: u64, dl: i64, s: u64, sl: i64) needs { C } {
+    let n = if sl < dl { sl } else { dl }
+    if n > 0 { let _ = C.memmove(d, s, n.to_u64()) }
+    if dl > n && dl > 0 { let _ = C.memset(d + n.to_u64(), 32, (dl - n).to_u64()) }
+}
+
+@export("frt_cmp") pub fn cmp(a: u64, al: i64, b: u64, bl: i64) -> i32 {
+    provide { std.Unsafe } {
+        let n = if al > bl { al } else { bl }
+        for i in 0..n {
+            let x: u8 = if i < al { peek(a + i.to_u64()) } else { 32 }
+            let y: u8 = if i < bl { peek(b + i.to_u64()) } else { 32 }
+            if x != y { return if x < y { -1 } else { 1 } }
+        }
+        0
+    }
+}
+
+@export("frt_len_trim") pub fn len_trim(s: u64, n: i64) -> i64 {
+    provide { std.Unsafe } { len_trim_(s, n) }
+}
+priv fn len_trim_(s: u64, n: i64) -> i64 needs { std.Unsafe } {
+    let i = if n < 0 { 0 } else { n }
+    while i > 0 && peek(s + i.to_u64() - 1) == 32 { i -= 1 }
+    i
+}
+
+@export("frt_adjust") pub fn adjust(d: u64, s: u64, n: i64, right: i32) {
+    provide { C, std.Unsafe } {
+        if n <= 0 { return }
+        let u = n.to_u64()
+        let _ = C.memset(d, 32, u)
+        if right != 0 {
+            let l = len_trim_(s, n).to_u64()
+            let _ = C.memcpy(d + u - l, s, l)
+        } else {
+            let k: u64 = 0
+            while k < u && peek(s + k) == 32 { k += 1 }
+            let _ = C.memcpy(d, s + k, u - k)
+        }
+    }
+}
+
+@export("frt_index") pub fn index(s: u64, n: i64, t: u64, m: i64, back: i32) -> i64 {
+    provide { std.Unsafe } {
+        if m > n { return 0 }
+        let last = n - m
+        for k in 0..=last {
+            let i = if back != 0 { last - k } else { k }
+            let j: i64 = 0
+            while j < m && peek(s + (i + j).to_u64()) == peek(t + j.to_u64()) { j += 1 }
+            if j == m { return i + 1 }
+        }
+        0
+    }
+}
+
+/// SCAN when `verify` is 0, VERIFY otherwise.
+@export("frt_scan") pub fn scan(s: u64, n: i64, t: u64, m: i64, back: i32, verify: i32) -> i64 {
+    provide { std.Unsafe } {
+        for k in 0..n {
+            let i = if back != 0 { n - 1 - k } else { k }
+            let c = peek(s + i.to_u64())
+            let hit = false
+            for j in 0..m {
+                if peek(t + j.to_u64()) == c { hit = true }
+            }
+            if hit == (verify == 0) { return i + 1 }
+        }
+        0
+    }
+}
+
+@export("frt_repeat") pub fn repeat(d: u64, s: u64, n: i64, times: i64) {
+    provide { C } {
+        for i in 0..times {
+            if n > 0 { let _ = C.memcpy(d + (i * n).to_u64(), s, n.to_u64()) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- arrays
+// Descriptor: base, element length, then (lower bound, extent, byte stride) per dimension.
+
+priv fn dim(d: u64, r: u64, f: u64) -> i64 needs { std.Unsafe } { load(d + 16 + r * 24 + f * 8).to_i64() }
+
+priv fn contig_(d: u64, rank: u64) -> bool needs { std.Unsafe } {
+    let want = load(d + 8).to_i64()
+    for r in 0..rank {
+        if dim(d, r, 1) > 1 && dim(d, r, 2) != want { return false }
+        want *= dim(d, r, 1)
+    }
+    true
+}
+
+/// The array's own storage when contiguous, else a packed copy in the arena.
+@export("frt_pack") pub fn pack(mut st: [u64], d: u64, rank: u64) -> u64 {
+    provide { C, std.Unsafe } {
+        if contig_(d, rank) { return load(d) }
+        let n = load(d + 8).to_i64()
+        for r in 0..rank { n *= dim(d, r, 1) }
+        let p = tmp_(mut st, n)
+        gather(d, rank, p, false)
+        p
+    }
+}
+/// Copies a packed argument back after the call.
+@export("frt_unpack") pub fn unpack(st: [u64], d: u64, rank: u64, p: u64) {
+    provide { C, std.Unsafe } {
+        if p != load(d) && st[TOP] != 0 { gather(d, rank, p, true) }
+    }
+}
+
+/// Copies between a strided array and contiguous storage at `p`; `out` writes the array.
+priv fn gather(d: u64, rank: u64, p: u64, out: bool) needs { C, std.Unsafe } {
+    let el = load(d + 8)
+    let at: [i64; 16] = [0; 16]
+    for r in 0..rank {
+        if dim(d, r, 1) <= 0 { return }
+    }
+    let q = p
+    loop {
+        let a = load(d).to_i64()
+        for r in 0..rank { a += at[r] * dim(d, r, 2) }
+        let _ = if out { C.memcpy(a.to_u64(), q, el) } else { C.memcpy(q, a.to_u64(), el) }
+        q += el
+        let r: u64 = 0
+        while r < rank {
+            at[r] += 1
+            if at[r] < dim(d, r, 1) { break }
+            at[r] = 0
+            r += 1
+        }
+        if r == rank { break }
+    }
+}
+
+// ---------------------------------------------------------------- records
+
+priv fn fail_io(mut st: [u64], code: i64, msg: str) needs { C, std.Unsafe } {
+    if st[STAT] != 0 { return }
+    st[STAT] = code.to_u64()
+    if st[WANT_STAT] == 0 { die(st, msg) }
+}
+
+priv fn reserve(mut st: [u64], n: u64) needs { C } {
+    if n > st[CAP] {
+        st[CAP] = n * 2 + 256
+        st[REC] = C.realloc(st[REC], st[CAP])
+    }
+}
+
+/// Writes at the current position, filling any gap a T or X edit left with blanks.
+priv fn put(mut st: [u64], s: [u8]) needs { C, std.Unsafe } {
+    let end = st[POS] + s.len()
+    reserve(mut st, end)
+    pad_to_pos(mut st)
+    for i in 0..s.len() { poke(st[REC] + st[POS] + i, s[i]) }
+    st[POS] = end
+    if end > st[LEN] { st[LEN] = end }
+}
+priv fn pad_to_pos(mut st: [u64]) needs { C, std.Unsafe } {
+    reserve(mut st, st[POS])
+    while st[LEN] < st[POS] {
+        poke(st[REC] + st[LEN], 32)
+        st[LEN] += 1
+    }
+}
+priv fn blanks(mut st: [u64], n: u64) needs { C, std.Unsafe } {
+    for _ in 0..n { put(mut st, " ") }
+}
+/// Right-justifies `s` in `w` columns, or fills with `*` when it does not fit. Width 0 is minimal.
+priv fn field(mut st: [u64], s: [u8], w: u64) needs { C, std.Unsafe } {
+    if w == 0 {
+        put(mut st, s)
+    } else if s.len() > w {
+        for _ in 0..w { put(mut st, "*") }
+    } else {
+        blanks(mut st, w - s.len())
+        put(mut st, s)
+    }
+}
+
+priv fn end_record(mut st: [u64], newline: bool) needs { C, std.Unsafe } {
+    if st[FILE] != 0 {
+        if !newline { pad_to_pos(mut st) }
+        let _ = C.fwrite(st[REC], 1, st[LEN], st[FILE])
+        if newline { emit(st[FILE], "\n") }
+    } else {
+        if st[ICNT] == 0 {
+            fail_io(mut st, -1, "End of file")
+        } else {
+            if st[LEN] > st[ILEN] { fail_io(mut st, -2, "End of record") }
+            if st[STAT] == 0 { assign_(st[IPTR], st[ILEN].to_i64(), st[REC], st[LEN].to_i64()) }
+            st[IPTR] += st[ILEN]
+            st[ICNT] -= 1
+        }
+    }
+    st[LEN] = 0
+    st[POS] = 0
+    st[LAST] = 0
+}
+
+/// Loads the next input record into the buffer.
+priv fn next_record(mut st: [u64]) needs { C, std.Unsafe } {
+    st[LEN] = 0
+    st[POS] = 0
+    if st[FILE] == 0 {
+        if st[ICNT] == 0 {
+            fail_io(mut st, -1, "End of file")
+            return
+        }
+        reserve(mut st, st[ILEN] + 1)
+        let _ = C.memcpy(st[REC], st[IPTR], st[ILEN])
+        st[LEN] = st[ILEN]
+        st[IPTR] += st[ILEN]
+        st[ICNT] -= 1
+        return
+    }
+    let any = false
+    loop {
+        let c = C.getc(st[FILE])
+        if c < 0 {
+            if !any { fail_io(mut st, -1, "End of file") }
+            return
+        }
+        any = true
+        if c == 10 { return }
+        reserve(mut st, st[LEN] + 2)
+        poke(st[REC] + st[LEN], c.to_u8())
+        st[LEN] += 1
+    }
+}
+
+// ---------------------------------------------------------------- transfer setup
+
+priv fn setup(mut st: [u64], line: u64, want_stat: i32, fmt: u64, flen: i64) needs { C, std.Unsafe } {
+    if st[ACTIVE] == 1 {
+        // A function in an I/O list started its own transfer: set the outer one aside.
+        let p = C.malloc(UNITS * 8 + 8)
+        for i in FMTD..RNG { store(p + i * 8, st[i]) }
+        store(p, st[OUTER])
+        st[OUTER] = p
+        st[REC] = 0
+        st[CAP] = 0
+    }
+    st[ACTIVE] = 1
+    st[LINE] = line
+    st[WANT_STAT] = want_stat.to_u64()
+    st[STAT] = 0
+    st[LEN] = 0
+    st[POS] = 0
+    st[LAST] = 0
+    st[ITEM] = 0
+    st[DONE] = 0
+    st[FMTD] = if fmt != 0 { 1 } else { 0 }
+    st[FMT] = fmt
+    st[FLEN] = flen.to_u64()
+    st[FPOS] = 0
+    st[DEPTH] = 0
+    st[REP] = 0
+    st[SCALE] = 0
+    st[PLUS] = 0
+    st[USED] = 0
+    st[REVERT] = 1
+    if fmt != 0 {
+        while st[FPOS] < st[FLEN] && peek(fmt + st[FPOS]) == 32 { st[FPOS] += 1 }
+        if st[FPOS] >= st[FLEN] || peek(fmt + st[FPOS]) != '(' { die(st, "Missing initial left parenthesis in format") }
+        st[FPOS] += 1
+        st[REVERT] = st[FPOS]
+    }
+}
+
+priv fn unit_file(mut st: [u64], unit: i64) -> u64 needs { C, std.Unsafe } {
+    if unit < 0 || unit > 99 {
+        fail_io(mut st, 5001, "Unit number $unit out of the supported range 0-99")
+        return 0
+    }
+    let u = unit.to_u64()
+    if st[UNITS + u] == 0 {
+        // An unopened unit is connected to fort.N, as gfortran does.
+        let p = cname(mut st, "fort.$u")
+        st[UNITS + u] = C.fopen(p, c"w+")
+    }
+    st[UNITS + u]
+}
+/// A NUL-terminated copy of `s` in the arena.
+priv fn cname(mut st: [u64], s: [u8]) -> u64 needs { C, std.Unsafe } {
+    let p = tmp_(mut st, s.len().to_i64() + 1)
+    for i in 0..s.len() { poke(p + i, s[i]) }
+    poke(p + s.len(), 0)
+    p
+}
+
+/// `kind`: 0 write, 1 read.
+@export("frt_begin") pub fn begin(mut st: [u64], line: u64, reading: i32, unit: i64, fmt: u64, flen: i64, adv: i32, stat: i32) {
+    provide { C, std.Unsafe } {
+        setup(mut st, line, stat, fmt, flen)
+        st[ADV] = adv.to_u64()
+        st[FILE] = unit_file(mut st, unit)
+        if st[FILE] == 0 { fail_io(mut st, 5002, "cannot open unit $unit") }
+        if reading != 0 && st[STAT] == 0 { next_record(mut st) }
+    }
+}
+@export("frt_begin_str") pub fn begin_str(mut st: [u64], line: u64, reading: i32, p: u64, len: i64, count: i64, fmt: u64, flen: i64, stat: i32) {
+    provide { C, std.Unsafe } {
+        setup(mut st, line, stat, fmt, flen)
+        st[ADV] = 1
+        st[FILE] = 0
+        st[IPTR] = p
+        st[ILEN] = len.to_u64()
+        st[ICNT] = count.to_u64()
+        if reading != 0 { next_record(mut st) }
+    }
+}
+@export("frt_end") pub fn end(mut st: [u64], reading: i32) -> i32 {
+    provide { C, std.Unsafe } {
+        if reading == 0 && st[STAT] == 0 {
+            if st[FMTD] == 1 { next_edit(mut st, false, false) }
+            end_record(mut st, st[ADV] == 1)
+        }
+        let code = st[STAT].to_i32()
+        st[ACTIVE] = 0
+        if st[OUTER] != 0 {
+            let p = st[OUTER]
+            C.free(st[REC])
+            for i in FMTD..RNG { st[i] = load(p + i * 8) }
+            st[OUTER] = load(p)
+            st[ACTIVE] = 1
+            C.free(p)
+        }
+        code
+    }
+}
+
+// ---------------------------------------------------------------- format interpreter
+
+priv fn fch(st: [u64]) -> u8 needs { std.Unsafe } {
+    let i = st[FPOS]
+    if i >= st[FLEN] { return 0 }
+    let c = peek(st[FMT] + i)
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+priv fn fnum(mut st: [u64], none: u64) -> u64 needs { std.Unsafe } {
+    let c = fch(st)
+    if c < '0' || c > '9' { return none }
+    let v: u64 = 0
+    while c >= '0' && c <= '9' {
+        v = (v * 10 + (c - '0').to_u64()) % 1000000000
+        st[FPOS] += 1
+        c = fch(st)
+    }
+    v
+}
+
+priv fn new_record(mut st: [u64], reading: bool) needs { C, std.Unsafe } {
+    if reading { next_record(mut st) } else { end_record(mut st, true) }
+}
+
+/// Runs control edits up to the next data edit, whose letter and widths land in EC..EE.
+/// Without `want` it stops at the end of the format, a colon or a data edit.
+priv fn next_edit(mut st: [u64], want: bool, reading: bool) needs { C, std.Unsafe } {
+    if want && st[REP] > 0 {
+        st[REP] -= 1
+        return
+    }
+    if !want && st[REP] > 0 { return }
+    while st[STAT] == 0 {
+        let c = fch(st)
+        if c == ' ' || c == ',' {
+            st[FPOS] += 1
+            continue
+        }
+        if c == 0 || (c == ')' && st[DEPTH] == 0) {
+            if !want { return }
+            if st[USED] == 0 { die(st, "Format has no data descriptor for the remaining items") }
+            new_record(mut st, reading)
+            st[FPOS] = st[REVERT]
+            st[USED] = 0
+            continue
+        }
+        if c == ')' {
+            let g = GROUPS + (st[DEPTH] - 1) * 2
+            st[g + 1] -= 1
+            if st[g + 1] > 0 { st[FPOS] = st[g] } else {
+                st[DEPTH] -= 1
+                st[FPOS] += 1
+            }
+            continue
+        }
+        let start = st[FPOS]
+        let n: u64 = 1
+        let neg = false
+        if c == '*' {
+            st[FPOS] += 1
+            n = 0xffffffff
+        } else {
+            if c == '-' || c == '+' {
+                neg = c == '-'
+                st[FPOS] += 1
+            }
+            n = fnum(mut st, 1)
+        }
+        while fch(st) == ' ' { st[FPOS] += 1 }
+        c = fch(st)
+        if c == '\'' || c == '"' {
+            let i = st[FPOS] + 1
+            loop {
+                if i >= st[FLEN] { die(st, "Unterminated character constant in format string") }
+                let ch = peek(st[FMT] + i)
+                if ch == c {
+                    if i + 1 < st[FLEN] && peek(st[FMT] + i + 1) == c { i += 1 } else { break }
+                }
+                let one: [u8; 1] = [ch]
+                put(mut st, one)
+                i += 1
+            }
+            st[FPOS] = i + 1
+            continue
+        }
+        st[FPOS] += 1
+        match c {
+            '(' => {
+                if st[DEPTH] == 16 { die(st, "format groups nested too deeply") }
+                if st[DEPTH] == 0 { st[REVERT] = start }
+                let g = GROUPS + st[DEPTH] * 2
+                st[g] = st[FPOS]
+                st[g + 1] = n
+                st[DEPTH] += 1
+            }
+            'x' => st[POS] += n
+            'p' => {
+                let k = n.to_i64()
+                st[SCALE] = if neg { (0 - k).to_u64() } else { n }
+            }
+            '/' => {
+                for _ in 0..n { new_record(mut st, reading) }
+            }
+            ':' => if !want { return }
+            's' => {
+                st[PLUS] = if fch(st) == 'p' { 1 } else { 0 }
+                if fch(st) == 'p' || fch(st) == 's' { st[FPOS] += 1 }
+            }
+            't' => {
+                let d = fch(st)
+                if d == 'l' || d == 'r' { st[FPOS] += 1 }
+                let k = fnum(mut st, 1)
+                if d == 'l' { st[POS] = if k > st[POS] { 0 } else { st[POS] - k } }
+                else if d == 'r' { st[POS] += k }
+                else { st[POS] = if k > 0 { k - 1 } else { 0 } }
+            }
+            'i' | 'f' | 'e' | 'g' | 'd' | 'a' | 'l' | 'z' | 'o' | 'b' => {
+                let kind = c
+                let d = fch(st)
+                if c == 'b' && (d == 'n' || d == 'z') {
+                    st[FPOS] += 1
+                    continue
+                }
+                if !want {
+                    st[FPOS] = start
+                    return
+                }
+                if c == 'e' && (d == 's' || d == 'n') {
+                    kind = d
+                    st[FPOS] += 1
+                }
+                st[EC] = kind.to_u64()
+                st[EW] = fnum(mut st, NONE)
+                st[ED] = NONE
+                st[EE] = NONE
+                if fch(st) == '.' {
+                    st[FPOS] += 1
+                    st[ED] = fnum(mut st, 0)
+                }
+                if fch(st) == 'e' && st[ED] != NONE {
+                    st[FPOS] += 1
+                    st[EE] = fnum(mut st, NONE)
+                }
+                if st[EW] == NONE && c != 'a' && c != 'l' { die(st, "Nonnegative width required in format") }
+                if n == 0 { die(st, "Zero repeat count not allowed in format") }
+                st[REP] = n - 1
+                st[USED] = 1
+                return
+            }
+            _ => die(st, "Unexpected element in format")
+        }
+    }
+}

@@ -1,0 +1,568 @@
+/// Item transfer: formatting and reading values for list-directed and formatted I/O.
+namespace frt
+
+/// Significant decimal digits of |x| and its decimal exponent, correctly rounded by libc.
+priv struct Dec {
+    neg: bool
+    d: Vec<u8>
+    e: i64
+}
+
+priv fn cfmt(x: f64, prec: u64, c: u8) -> Vec<u8> needs { C, std.Unsafe } {
+    let f: Vec<u8> = std.bytes.of_str("%.$prec")
+    f.push(c)
+    f.push(0)
+    let out: Vec<u8> = []
+    provide { std.mem.Arena } {
+        let fs = std.ffi.CStr.from_bytes(f[0..f.len() - 1]) catch { Malformed { .. } => c"%e" }
+        let probe: [u8; 1] = [0]
+        let n = C.strfromd(mut probe, fs, x).to_u64()
+        for _ in 0..n + 1 { out.push(0) }
+        let _ = C.strfromd(mut out.items.slice_mut(0, n + 1), fs, x)
+    }
+    out.truncate(out.len() - 1)
+    out
+}
+
+priv fn decimal(x: f64, digits: u64) -> Dec needs { C, std.Unsafe } {
+    let s = cfmt(x, digits - 1, 'e')
+    let r = Dec { neg: false, d: [], e: 0 }
+    let i: u64 = 0
+    while i < s.len() && s[i] != 'e' {
+        if s[i] == '-' { r.neg = true }
+        if s[i] >= '0' && s[i] <= '9' { r.d.push(s[i]) }
+        i += 1
+    }
+    i += 1
+    let neg = i < s.len() && s[i] == '-'
+    i += 1
+    while i < s.len() {
+        r.e = r.e * 10 + (s[i] - '0').to_i64()
+        i += 1
+    }
+    if neg { r.e = 0 - r.e }
+    r
+}
+
+priv fn special(x: f64, w: u64, plus: bool) -> Vec<u8> {
+    if x != x { return std.bytes.of_str("NaN") }
+    let long = w == 0 || w >= 8
+    if x < 0.0 { return if long && w != 8 { std.bytes.of_str("-Infinity") } else { std.bytes.of_str("-Inf") } }
+    if plus { return if long && w != 8 { std.bytes.of_str("+Infinity") } else { std.bytes.of_str("+Inf") } }
+    if long { std.bytes.of_str("Infinity") } else { std.bytes.of_str("Inf") }
+}
+priv fn finite(x: f64) -> bool { x - x == 0.0 }
+
+priv fn push_exp(mut o: Vec<u8>, e: i64, digits: u64, letter: u8) {
+    let a = if e < 0 { 0 - e } else { e }
+    let n = digits
+    if digits == NONE {
+        n = if a > 99 { 3 } else { 2 }
+        if a <= 99 { o.push(letter) }
+    } else { o.push(letter) }
+    o.push(if e < 0 { '-' } else { '+' })
+    let t: Vec<u8> = std.bytes.of_str("$a")
+    for _ in t.len()..n { o.push('0') }
+    for c in t { o.push(c) }
+}
+
+/// Default (list-directed and G0) form: 9 or 17 significant digits, exponent form outside [0.1, 10**d).
+priv fn default_real(x: f64, k: i32) -> Vec<u8> needs { C, std.Unsafe } {
+    if !finite(x) { return special(x, 0, false) }
+    let nd: u64 = if k == 4 { 9 } else { 17 }
+    let o: Vec<u8> = []
+    let r = decimal(x, nd)
+    if r.neg { o.push('-') }
+    if x != 0.0 && (r.e < -1 || r.e >= nd.to_i64()) {
+        o.push(r.d[0])
+        o.push('.')
+        for i in 1..nd { o.push(r.d[i]) }
+        push_exp(mut o, r.e, if k == 4 { 2 } else { 3 }, 'E')
+    } else {
+        let before = r.e + 1
+        if before <= 0 { o.push('0') }
+        for i in 0..nd {
+            if i.to_i64() == before { o.push('.') }
+            o.push(r.d[i])
+        }
+        if before == nd.to_i64() { o.push('.') }
+    }
+    o
+}
+
+/// Fw.d digits without padding; a leading zero is dropped when `w` leaves no room for it.
+priv fn fixed(x: f64, w: u64, d: u64, plus: bool) -> Vec<u8> needs { C, std.Unsafe } {
+    if !finite(x) { return special(x, w, plus) }
+    let s = cfmt(x, d, 'f')
+    let o: Vec<u8> = []
+    let i: u64 = 0
+    if s[0] == '-' {
+        o.push('-')
+        i = 1
+    } else if plus { o.push('+') }
+    let tail = s.len() - i + (if d == 0 { 1u64 } else { 0u64 })
+    if s[i] == '0' && d > 0 && (w == 0 || o.len() + tail > w) { i += 1 }
+    for j in i..s.len() { o.push(s[j]) }
+    if d == 0 { o.push('.') }
+    o
+}
+
+priv fn exponential(st: [u64], x: f64, kind: u8) -> Vec<u8> needs { C, std.Unsafe } {
+    let w = st[EW]
+    let d = if st[ED] == NONE { 6 } else { st[ED] }
+    let plus = st[PLUS] == 1
+    if !finite(x) { return special(x, w, plus) }
+    let scale = if kind == 's' || kind == 'n' { 1 } else { st[SCALE].to_i64() }
+    let digits = if scale > 0 { d + 1 } else if d.to_i64() + scale > 0 { (d.to_i64() + scale).to_u64() } else { 1 }
+    let r = decimal(x, digits)
+    let before = scale
+    let e = if x == 0.0 { 0 } else { r.e + 1 - scale }
+    if kind == 'n' && x != 0.0 {
+        let m = ((r.e % 3) + 3) % 3
+        r = decimal(x, d + 1 + m.to_u64())
+        m = ((r.e % 3) + 3) % 3
+        before = m + 1
+        e = r.e - m
+    }
+    let o: Vec<u8> = []
+    if r.neg { o.push('-') } else if plus { o.push('+') }
+    if before <= 0 {
+        // Room for the optional zero: sign, point, d digits and a four-column exponent.
+        let expw = if st[EE] == NONE { 4 } else { st[EE] + 2 }
+        if w == 0 || w >= o.len() + d + 2 + expw { o.push('0') }
+        o.push('.')
+        for _ in 0..(0 - before) { o.push('0') }
+        for c in r.d { o.push(c) }
+    } else {
+        for i in 0..before { o.push(if i.to_u64() < r.d.len() { r.d[i.to_u64()] } else { '0' }) }
+        o.push('.')
+        for i in before.to_u64()..before.to_u64() + d {
+            if i < r.d.len() { o.push(r.d[i]) }
+        }
+    }
+    push_exp(mut o, e, st[EE], if kind == 'd' { 'D' } else { 'E' })
+    o
+}
+
+priv fn put_real(mut st: [u64], x: f64, k: i32) needs { C, std.Unsafe } {
+    let c: u8 = st[EC].to_u8()
+    let w = st[EW]
+    let plus = st[PLUS] == 1
+    match c {
+        'f' => {
+            let y = x
+            let p = st[SCALE].to_i64()
+            for _ in 0..p { y = y * 10.0 }
+            field(mut st, fixed(y, w, if st[ED] == NONE { 0 } else { st[ED] }, plus), w)
+        }
+        'e' | 'd' | 's' | 'n' => field(mut st, exponential(st, x, c), w)
+        'g' => {
+            if w == 0 && st[ED] == NONE {
+                put(mut st, default_real(x, k))
+                return
+            }
+            let d = if st[ED] == NONE || st[ED] == 0 { 1 } else { st[ED] }
+            let r = decimal(x, d)
+            let n: u64 = if w == 0 { 0 } else if st[EE] == NONE { 4 } else { st[EE] + 2 }
+            if !finite(x) {
+                field(mut st, special(x, w, plus), w)
+            } else if x == 0.0 || (r.e >= -1 && r.e < d.to_i64()) {
+                let dd = if x == 0.0 { d - 1 } else { (d.to_i64() - r.e - 1).to_u64() }
+                let fw = if w > n { w - n } else { 0 }
+                field(mut st, fixed(x, fw, dd, plus), fw)
+                blanks(mut st, n)
+            } else {
+                field(mut st, exponential(st, x, 'e'), w)
+            }
+        }
+        _ => die(st, "Expected ${edit_name(c)} data for item ${st[ITEM]} in formatted transfer, got REAL")
+    }
+}
+priv fn edit_name(c: u8) -> str {
+    match c {
+        'i' => "INTEGER", 'a' => "CHARACTER", 'l' => "LOGICAL",
+        _ => "REAL"
+    }
+}
+
+/// List-directed output: a non-character item, right-justified with its separator.
+priv fn list_item(mut st: [u64], s: [u8], w: u64, tail: u64) needs { C, std.Unsafe } {
+    blanks(mut st, if w > s.len() + tail { w - s.len() - tail } else { 1 })
+    put(mut st, s)
+    blanks(mut st, tail)
+    st[LAST] = 1
+}
+
+priv fn ready(mut st: [u64]) -> bool needs { C, std.Unsafe } {
+    if st[STAT] != 0 { return false }
+    st[ITEM] += 1
+    if st[FMTD] == 1 { next_edit(mut st, true, false) }
+    st[STAT] == 0
+}
+
+@export("frt_wint") pub fn wint(mut st: [u64], v: i64, k: i32) {
+    provide { C, std.Unsafe } {
+        if !ready(mut st) { return }
+        if st[FMTD] == 0 {
+            let w: u64 = match k { 1 => 5, 2 => 7, 4 => 12, _ => 21 }
+            list_item(mut st, "$v", w, 0)
+            return
+        }
+        let c: u8 = st[EC].to_u8()
+        match c {
+            'i' | 'g' => {
+                let s: Vec<u8> = std.bytes.of_str("$v")
+                let o: Vec<u8> = []
+                let from: u64 = if v < 0 { 1 } else { 0 }
+                if v < 0 { o.push('-') } else if st[PLUS] == 1 { o.push('+') }
+                if c == 'i' && st[ED] != NONE {
+                    for _ in (s.len() - from)..st[ED] { o.push('0') }
+                    if st[ED] == 0 && v == 0 { s = [] }
+                }
+                for i in from..s.len() { o.push(s[i]) }
+                field(mut st, o, st[EW])
+            }
+            'z' | 'o' | 'b' => {
+                let u = v.to_u64()
+                if k < 8 { u = u & ((1u64 << (k.to_u64() * 8)) - 1) }
+                let sh: u64 = if c == 'z' { 4 } else if c == 'o' { 3 } else { 1 }
+                let rev: Vec<u8> = []
+                loop {
+                    let d = (u & ((1u64 << sh) - 1)).to_u8()
+                    rev.push(if d < 10 { d + 48 } else { d + 55 })
+                    u = u >> sh
+                    if u == 0 { break }
+                }
+                while st[ED] != NONE && rev.len() < st[ED] { rev.push('0') }
+                rev.reverse()
+                field(mut st, rev, st[EW])
+            }
+            _ => die(st, "Expected ${edit_name(c)} for item ${st[ITEM]} in formatted transfer, got INTEGER")
+        }
+    }
+}
+
+@export("frt_wreal") pub fn wreal(mut st: [u64], x: f64, k: i32) {
+    provide { C, std.Unsafe } { real_item(mut st, x, k) }
+}
+priv fn real_item(mut st: [u64], x: f64, k: i32) needs { C, std.Unsafe } {
+    if !ready(mut st) { return }
+    if st[FMTD] == 0 {
+        let tail: u64 = if !finite(x) { 0 } else if k == 4 { 4 } else { 5 }
+        let s = default_real(x, k)
+        for c in s { if c == 'E' { tail = 0 } }
+        list_item(mut st, s, if k == 4 { 17 } else { 26 }, tail)
+    } else { put_real(mut st, x, k) }
+}
+
+@export("frt_wcplx") pub fn wcplx(mut st: [u64], re: f64, im: f64, k: i32) {
+    provide { C, std.Unsafe } {
+        if st[FMTD] == 1 {
+            real_item(mut st, re, k)
+            real_item(mut st, im, k)
+            return
+        }
+        if !ready(mut st) { return }
+        let o: Vec<u8> = ['(']
+        for c in default_real(re, k) { o.push(c) }
+        o.push(',')
+        for c in default_real(im, k) { o.push(c) }
+        o.push(')')
+        list_item(mut st, o, if k == 4 { 36 } else { 54 }, 0)
+    }
+}
+
+@export("frt_wlog") pub fn wlog(mut st: [u64], v: i32) {
+    provide { C, std.Unsafe } {
+        if !ready(mut st) { return }
+        let s = if v != 0 { "T" } else { "F" }
+        if st[FMTD] == 0 {
+            list_item(mut st, s, 2, 0)
+            return
+        }
+        let c: u8 = st[EC].to_u8()
+        if c != 'l' && c != 'g' { die(st, "Expected ${edit_name(c)} for item ${st[ITEM]} in formatted transfer, got LOGICAL") }
+        field(mut st, s, if st[EW] == NONE { 1 } else { st[EW] })
+    }
+}
+
+@export("frt_wstr") pub fn wstr(mut st: [u64], p: u64, len: i64) {
+    provide { C, std.Unsafe } {
+        if !ready(mut st) { return }
+        let n = if len < 0 { 0 } else { len.to_u64() }
+        if st[FMTD] == 0 {
+            if st[LAST] != 2 { blanks(mut st, 1) }
+            put_raw(mut st, p, n)
+            st[LAST] = 2
+            return
+        }
+        let c: u8 = st[EC].to_u8()
+        if c != 'a' && c != 'g' { die(st, "Expected ${edit_name(c)} for item ${st[ITEM]} in formatted transfer, got CHARACTER") }
+        let w = if st[EW] == NONE || st[EW] == 0 { n } else { st[EW] }
+        if w > n { blanks(mut st, w - n) }
+        put_raw(mut st, p, if w < n { w } else { n })
+    }
+}
+priv fn put_raw(mut st: [u64], p: u64, n: u64) needs { C, std.Unsafe } {
+    let end = st[POS] + n
+    reserve(mut st, end)
+    pad_to_pos(mut st)
+    if n > 0 { let _ = C.memcpy(st[REC] + st[POS], p, n) }
+    st[POS] = end
+    if end > st[LEN] { st[LEN] = end }
+}
+
+// ---------------------------------------------------------------- input
+
+priv fn rch(st: [u64]) -> u8 needs { std.Unsafe } { if st[POS] < st[LEN] { peek(st[REC] + st[POS]) } else { 10 } }
+priv fn is_sep(c: u8) -> bool { c == ' ' || c == ',' || c == '/' || c == 10 || c == 13 || c == 9 || c == ';' }
+
+/// Collects the next field's bytes. Returns false when the item keeps its value.
+priv fn token(mut st: [u64], mut t: Vec<u8>, text: bool) -> bool needs { C, std.Unsafe } {
+    if st[STAT] != 0 || st[DONE] == 1 { return false }
+    st[ITEM] += 1
+    if st[FMTD] == 1 {
+        next_edit(mut st, true, true)
+        if st[STAT] != 0 { return false }
+        let w = st[EW]
+        for _ in 0..(if w == NONE { if st[LEN] > st[POS] { st[LEN] - st[POS] } else { 0 } } else { w }) {
+            if st[POS] < st[LEN] { t.push(rch(st)) }
+            st[POS] += 1
+        }
+        return true
+    }
+    loop {
+        let c = rch(st)
+        if c == 10 {
+            next_record(mut st)
+            if st[STAT] != 0 { return false }
+        } else if c == ' ' || c == 9 || c == 13 { st[POS] += 1 } else { break }
+    }
+    let c = rch(st)
+    if c == '/' {
+        st[DONE] = 1
+        return false
+    }
+    let got = c != ','
+    if text && (c == '\'' || c == '"') {
+        st[POS] += 1
+        loop {
+            let d = rch(st)
+            if d == 10 && st[POS] >= st[LEN] {
+                next_record(mut st)
+                if st[STAT] != 0 { return false }
+                continue
+            }
+            st[POS] += 1
+            if d == c {
+                if rch(st) == c { st[POS] += 1 } else { break }
+            }
+            t.push(d)
+        }
+    } else {
+        while !is_sep(rch(st)) {
+            t.push(rch(st))
+            st[POS] += 1
+        }
+    }
+    // One comma belongs to this item's separator.
+    while rch(st) == ' ' || rch(st) == 9 { st[POS] += 1 }
+    if rch(st) == ',' { st[POS] += 1 }
+    got
+}
+
+priv fn squeeze(t: Vec<u8>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for c in t { if c != ' ' && c != 13 { o.push(if c == 'd' || c == 'D' { 'e' } else { c }) } }
+    o
+}
+priv fn bad(mut st: [u64], what: str) needs { C, std.Unsafe } {
+    let how = if st[FMTD] == 1 { "Bad value during ${what} read" } else { "Bad ${what} for item ${st[ITEM]} in list input" }
+    fail_io(mut st, 5010, how)
+}
+
+@export("frt_rint") pub fn rint(mut st: [u64], p: u64, k: i32) {
+    provide { C, std.Unsafe } {
+        let t: Vec<u8> = []
+        if !token(mut st, mut t, false) { return }
+        let s = squeeze(t)
+        let v: i64 = 0
+        let i: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+        let max: i64 = match k { 1 => 127, 2 => 32767, 4 => 2147483647, _ => 9223372036854775807 }
+        if s.len() == i && !(s.len() == 0 && st[FMTD] == 1) {
+            bad(mut st, "integer")
+            return
+        }
+        for j in i..s.len() {
+            if s[j] < '0' || s[j] > '9' {
+                bad(mut st, "integer")
+                return
+            }
+            let d = (s[j] - '0').to_i64()
+            if v > (max - d) / 10 {
+                fail_io(mut st, 5010, "Integer overflow while reading item ${st[ITEM]}")
+                return
+            }
+            v = v * 10 + d
+        }
+        if i == 1 && s[0] == '-' { v = 0 - v }
+        for b in 0..k.to_u64() { poke(p + b, ((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+    }
+}
+
+@export("frt_rreal") pub fn rreal(mut st: [u64], p: u64, k: i32) {
+    provide { C, std.Unsafe } {
+        let t: Vec<u8> = []
+        if !token(mut st, mut t, false) { return }
+        let s = squeeze(t)
+        if s.len() == 0 { s.push('0') }
+        let point = false
+        for c in s {
+            if c == '.' { point = true }
+            if c == 'x' || c == 'X' || c == '(' {
+                bad(mut st, "real number")
+                return
+            }
+        }
+        let b = cname(mut st, s)
+        let endp = tmp_(mut st, 8)
+        let x = C.strtod(b, endp)
+        if load(endp) != b + s.len() {
+            bad(mut st, "real number")
+            return
+        }
+        if st[FMTD] == 1 && !point && st[ED] != NONE {
+            for _ in 0..st[ED] { x = x / 10.0 }
+        }
+        if k == 4 { std.ffi.MutPtr.from_raw<f32>(p).write(x.to_f32()) } else { std.ffi.MutPtr.from_raw<f64>(p).write(x) }
+    }
+}
+
+@export("frt_rlog") pub fn rlog(mut st: [u64], p: u64, k: i32) {
+    provide { C, std.Unsafe } {
+        let t: Vec<u8> = []
+        if !token(mut st, mut t, false) { return }
+        let s = squeeze(t)
+        let i: u64 = if s.len() > 0 && s[0] == '.' { 1 } else { 0 }
+        let c: u8 = if i < s.len() { s[i] } else { 0 }
+        if c != 't' && c != 'T' && c != 'f' && c != 'F' {
+            bad(mut st, "logical value")
+            return
+        }
+        for b in 0..k.to_u64() { poke(p + b, 0) }
+        if c == 't' || c == 'T' { poke(p, 1) }
+    }
+}
+
+@export("frt_rstr") pub fn rstr(mut st: [u64], p: u64, len: i64) {
+    provide { C, std.Unsafe } {
+        let t: Vec<u8> = []
+        if st[FMTD] == 1 && st[STAT] == 0 {
+            // A without a width takes the variable's length.
+            next_edit(mut st, true, true)
+            if st[STAT] != 0 { return }
+            if st[EW] == NONE { st[EW] = len.to_u64() }
+            st[REP] += 1
+        }
+        if !token(mut st, mut t, true) { return }
+        let n = len.to_u64()
+        let skip = if t.len() > n && st[FMTD] == 1 { t.len() - n } else { 0 }
+        for i in 0..n { poke(p + i, if i + skip < t.len() { t[i + skip] } else { 32 }) }
+    }
+}
+
+// ---------------------------------------------------------------- files, clocks, random numbers
+
+/// `status`/`action`/`position` arrive as their first letters; unit -1 with `newunit` picks a free one.
+@export("frt_open") pub fn open(mut st: [u64], line: u64, unit: i64, name: u64, nlen: i64, status: i32, action: i32, position: i32, want: i32) -> i64 {
+    provide { C, std.Unsafe } {
+        st[LINE] = line
+        st[STAT] = 0
+        st[WANT_STAT] = want.to_u64()
+        let u = unit
+        if u == -1 {
+            u = 99
+            while u > 9 && st[UNITS + u.to_u64()] != 0 { u -= 1 }
+        }
+        if u < 0 || u > 99 {
+            fail_io(mut st, 5001, "Unit number $u out of the supported range 0-99")
+            return -1
+        }
+        let i = UNITS + u.to_u64()
+        if st[i] != 0 && u > 6 { let _ = C.fclose(st[i]) }
+        let nm: Vec<u8> = []
+        for j in 0..len_trim_(name, nlen).to_u64() { nm.push(peek(name + j)) }
+        if nlen < 0 { nm = std.bytes.of_str("fort.$u") }
+        let p = cname(mut st, nm)
+        let f: u64 = 0
+        let shown = std.text.from_utf8_lossy(nm)
+        if status == 110 {
+            f = C.fopen(p, c"wx+")
+        } else if status == 114 || status == 115 {
+            f = C.fopen(p, c"w+")
+        } else if position == 97 {
+            f = C.fopen(p, c"a+")
+        } else {
+            f = if action == 1 { C.fopen(p, c"r") } else { C.fopen(p, c"r+") }
+            if f == 0 { f = C.fopen(p, c"r") }
+            if f == 0 && status != 111 { f = C.fopen(p, c"w+") }
+        }
+        st[i] = f
+        if f == 0 {
+            let why = if status == 111 { "No such file or directory" } else if status == 110 { "File exists" } else { "Cannot open" }
+            fail_io(mut st, if status == 110 { 17 } else { 2 }, "Cannot open file '$shown': $why")
+        }
+        u
+    }
+}
+
+@export("frt_close") pub fn close(mut st: [u64], unit: i64) {
+    provide { C } {
+        if unit < 0 || unit > 99 || unit == 0 || unit == 5 || unit == 6 { return }
+        let i = UNITS + unit.to_u64()
+        if st[i] != 0 { let _ = C.fclose(st[i]) }
+        st[i] = 0
+    }
+}
+@export("frt_rewind") pub fn rewind(st: [u64], unit: i64) {
+    provide { C } {
+        if unit >= 0 && unit <= 99 && st[UNITS + unit.to_u64()] != 0 { C.rewind(st[UNITS + unit.to_u64()]) }
+    }
+}
+
+@export("frt_iostat") pub fn iostat(st: [u64]) -> i32 { st[STAT].to_i32() }
+
+@export("frt_cpu") pub fn cpu() -> f64 {
+    provide { C } { C.clock().to_f64() / 1000000.0 }
+}
+@export("frt_clock") pub fn clock(mut st: [u64]) -> i64 {
+    provide { C, std.Unsafe } {
+        let p = tmp_(mut st, 16)
+        let _ = C.clock_gettime(1, p)
+        (load(p) * 1000000000 + load(p + 8)).to_i64()
+    }
+}
+/// xorshift64*: deterministic from the fixed seed set in `init`.
+@export("frt_random") pub fn random(mut st: [u64]) -> f64 {
+    let x = st[RNG]
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    st[RNG] = x
+    (x.wrapping_mul(0x2545f4914f6cdd1d) >> 11).to_f64() / 9007199254740992.0
+}
+
+@export("frt_argc") pub fn argc(st: [u64]) -> i32 { st[ARGC].to_i32() - 1 }
+/// Length of argument `i`, whose blank-padded text goes to `d`; -1 when there is none.
+@export("frt_arg") pub fn arg(st: [u64], i: i32, d: u64, dl: i64) -> i64 {
+    provide { C, std.Unsafe } {
+        if i < 0 || i.to_u64() >= st[ARGC] {
+            assign_(d, dl, d, 0)
+            return -1
+        }
+        let p = load(st[ARGV] + i.to_u64() * 8)
+        let n = C.strlen(p).to_i64()
+        assign_(d, dl, p, n)
+        n
+    }
+}

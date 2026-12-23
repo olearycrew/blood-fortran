@@ -1,0 +1,1031 @@
+/// Declarations: turns specification parts into symbols, types and procedures, then gives them storage.
+namespace bfc
+
+fn spec_type(a: Ast, mut g: Gen, e: u32) -> Ty fails { Bad } {
+    let s = a.s(e)
+    let k = a.kid(e, 0)
+    match s {
+        "type" | "class" => {
+            let i = g.find(a.s(k))
+            if i == 0 || g.syms[i.to_u64()].kind != .Type { fail bad(a, e, "derived type '${a.s(k)}' has not been declared") }
+            Ty { b: .Der, k: 0, d: g.syms[i.to_u64()].ix }
+        }
+        "character" => {
+            if k != 0 && Gen.kind_of(a, mut g, k)? != 1 { fail bad(a, e, "only default CHARACTER kind is supported") }
+            CHR
+        }
+        "integer" | "logical" => Ty { b: if s == "integer" { .Int } else { .Log }, k: if k == 0 { 4 } else { Gen.kind_of(a, mut g, k)? } }
+        "real" | "complex" => {
+            let n: u32 = if k == 0 { 4 } else { Gen.kind_of(a, mut g, k)? }
+            if n < 4 { fail bad(a, e, "kind $n is not supported for ${s}") }
+            Ty { b: if s == "real" { .Real } else { .Cpx }, k: n }
+        }
+        _ => fail bad(a, e, "unknown type '$s'")
+    }
+}
+
+fn set_attr(a: Ast, mut s: Sym, at: u32) fails { Bad } {
+    match a.s(at) {
+        "parameter" => { s.param = true; s.ro = true }
+        "allocatable" => s.alloc = true
+        "pointer" => s.ptr = true
+        "target" => s.target = true
+        "optional" => s.opt = true
+        "save" => s.save = true
+        "value" => s.value = true
+        "external" => s.external = true
+        "private" => s.hidden = true
+        "intent(in)" => s.ro = true
+        "intent(out)" => s.out = true
+        "intent(inout)" => s.inout = true
+        "dimension" => {
+            s.dims = a.kid(at, 0)
+        }
+        "abstract" | "extends" | "nopass" | "pass" => fail bad(a, at, "attribute '${a.s(at)}' is not valid here")
+        _ => ()
+    }
+}
+
+fn set_len(a: Ast, mut s: Sym, x: u32) {
+    if x == 0 { return }
+    s.lenx = x
+    s.lenk = if a.k(x) != .Star { .Expr } else if a.s(x) == ":" { .Colon } else { .Star }
+}
+
+/// Defines a symbol, completing one that so far only has attributes.
+fn enter(a: Ast, mut g: Gen, move s: Sym) -> u32 fails { Bad } {
+    let i = g.local(g.sc, s.name)
+    if i == 0 { return g.define(g.sc, move s) }
+    let old = g.syms[i.to_u64()].clone()
+    if old.pos != 0 && s.ty.b != .None && (old.ty.b != .None || old.kind != .Var) && !(old.kind == .Proc && old.ty.b == .None && s.external) {
+        fail Bad { pos: s.pos, msg: "symbol '${s.name}' is already declared" }
+    }
+    if s.ty.b != .None {
+        old.ty = s.ty
+        old.lenk = s.lenk
+        old.lenx = s.lenx
+        old.class = s.class
+    }
+    if s.rank > 0 {
+        old.rank = s.rank
+        old.dims = s.dims
+    }
+    if s.init != 0 { old.init = s.init }
+    if s.ix != 0 { old.ix = s.ix }
+    old.pos = s.pos
+    old.param = old.param || s.param
+    old.alloc = old.alloc || s.alloc
+    old.ptr = old.ptr || s.ptr
+    old.target = old.target || s.target
+    old.opt = old.opt || s.opt
+    old.save = old.save || s.save
+    old.value = old.value || s.value
+    old.ro = old.ro || s.ro
+    old.out = old.out || s.out
+    old.inout = old.inout || s.inout
+    old.hidden = old.hidden || s.hidden
+    old.external = old.external || s.external
+    g.syms[i.to_u64()] = move old
+    i
+}
+
+/// A placeholder procedure for EXTERNAL names and interfaces.
+fn implicit_proc(mut g: Gen, name: str, ty: Ty) -> u32 {
+    let sc = g.scope(0, 0)
+    let r = if ty.b == .None { 0 } else { g.define(sc, Sym { name: "r", kind: .Var, ty, result: true }) }
+    g.procs.push(Proc { name: name.clone(), link: "", node: 0, scope: sc, res: r, implicit: true })
+    (g.procs.len() - 1).to_u32()
+}
+
+fn declare(a: Ast, mut g: Gen, d: u32) fails { Bad } {
+    match a.k(d) {
+        .Nil | .Label => ()
+        .Implicit => g.scopes[g.sc.to_u64()].strict = true
+        .Use => use_module(a, mut g, d)?
+        .TypeDef => type_def(a, mut g, d)?
+        .Data => g.scopes[g.sc.to_u64()].data.push(d)
+        .Decl => {
+            let sp = a.kid(d, 0)
+            let base = Sym { name: "", kind: .Var }
+            if a.s(sp) == "procedure" {
+                let i = g.find(a.s(a.kid(sp, 0)))
+                if i == 0 || g.syms[i.to_u64()].kind != .Proc { fail bad(a, sp, "'${a.s(a.kid(sp, 0))}' is not an explicit interface") }
+                base.external = true
+                base.ix = g.syms[i.to_u64()].ix
+            } else {
+                base.ty = spec_type(a, mut g, sp)?
+                base.class = a.s(sp) == "class"
+                if a.s(sp) == "character" { set_len(a, mut base, a.kid(sp, 1)) }
+            }
+            for at in a.rest(a.kid(d, 1), 0) { set_attr(a, mut base, at)? }
+            for x in a.rest(d, 2) {
+                let s = base.clone()
+                s.name = a.s(x)
+                s.pos = a.pos(x)
+                entity(a, mut g, mut s, x)?
+                if s.param && s.init == 0 { fail bad(a, x, "named constant '${s.name}' has no value") }
+                if s.external && s.ix == 0 { s.ix = implicit_proc(mut g, s.name, s.ty) }
+                let _ = enter(a, mut g, move s)?
+            }
+        }
+        .AttrStmt => {
+            let at = a.kid(d, 0)
+            let names = a.rest(d, 1)
+            if names.len() == 0 && a.s(at) != "save" { return }
+            for x in names {
+                let s = Sym { name: a.s(x), kind: .Var, pos: 0 }
+                if a.s(at) == "private" || a.s(at) == "public" { continue }
+                set_attr(a, mut s, at)?
+                entity(a, mut g, mut s, x)?
+                let i = enter(a, mut g, move s)?
+                if g.syms[i.to_u64()].external && g.syms[i.to_u64()].ix == 0 {
+                    let y = g.syms[i.to_u64()].clone()
+                    g.syms[i.to_u64()].ix = implicit_proc(mut g, y.name, y.ty)
+                }
+            }
+        }
+        .Iface => interface(a, mut g, d)?
+        _ => fail bad(a, d, "unsupported declaration")
+    }
+}
+
+fn entity(a: Ast, mut g: Gen, mut s: Sym, x: u32) fails { Bad } {
+    if a.kid(x, 0) != 0 { s.dims = a.kid(x, 0) }
+    if a.kid(x, 1) != 0 { set_len(a, mut s, a.kid(x, 1)) }
+    if a.kid(x, 2) != 0 { s.init = a.kid(x, 2) }
+    if s.dims != 0 {
+        s.rank = a.n[s.dims.to_u64()].kids.len().to_u32()
+        if s.rank > 15 { fail bad(a, x, "too many dimensions") }
+        for d in a.rest(s.dims, 0) {
+            if (s.alloc || s.ptr) != (a.s(d) == ":") && (s.alloc || s.ptr) { fail bad(a, x, "'${s.name}' must have a deferred shape") }
+        }
+    }
+}
+
+fn use_module(a: Ast, mut g: Gen, d: u32) fails { Bad } {
+    let m = g.modules.get(a.s(d)) ?? 0
+    if m == 0 { fail bad(a, d, "module '${a.s(d)}' not found (modules must come before their users)") }
+    let l = a.kid(d, 0)
+    let here = g.sc.to_u64()
+    let renamed: Set<str> = Set.new()
+    for x in a.rest(l, 0) {
+        let i = g.local(m, a.s(a.kid(x, 0)))
+        if i == 0 || g.syms[i.to_u64()].hidden { fail bad(a, x, "symbol '${a.s(a.kid(x, 0))}' not found in module '${a.s(d)}'") }
+        g.scopes[here].names.insert(a.s(x), i)
+        let _ = renamed.insert(a.s(a.kid(x, 0)))
+    }
+    if a.s(l) == "only" { return }
+    let names = g.scopes[m.to_u64()].names.keys()
+    for n in names {
+        let i = g.local(m, n)
+        if !g.syms[i.to_u64()].hidden && !renamed.contains(n) { g.scopes[here].names.insert(n.clone(), i) }
+    }
+}
+
+fn interface(a: Ast, mut g: Gen, d: u32) fails { Bad } {
+    let list: Vec<u32> = []
+    for x in a.rest(d, 0) {
+        if a.k(x) == .ModProc {
+            for n in a.rest(x, 0) {
+                let i = g.find(a.s(n))
+                if i == 0 || g.syms[i.to_u64()].kind != .Proc { fail bad(a, n, "'${a.s(n)}' is not a module procedure") }
+                list.push(i)
+            }
+        } else {
+            let p = new_proc(a, mut g, x, 0, "")
+            let i = enter(a, mut g, Sym { name: a.s(x), kind: .Proc, ix: p, pos: a.pos(x) })?
+            g.syms[i.to_u64()].kind = .Proc
+            g.syms[i.to_u64()].ix = p
+            list.push(i)
+            let save = g.sc
+            declare_proc(a, mut g, p, save)?
+            g.sc = save
+        }
+    }
+    let nm = a.s(d)
+    if nm == "" { return }
+    let old = g.find(nm)
+    if old != 0 && g.syms[old.to_u64()].kind == .Generic {
+        for i in list { g.generics[g.syms[old.to_u64()].ix.to_u64()].push(i) }
+        return
+    }
+    g.generics.push(move list)
+    let ix = (g.generics.len() - 1).to_u32()
+    // A generic may share its name with a derived type or a specific; the generic is found first.
+    let _ = g.define(g.sc, Sym { name: nm, kind: .Generic, ix, pos: a.pos(d) })
+}
+
+fn const_bound(a: Ast, mut g: Gen, e: u32) -> i64 fails { Bad } { if e == 0 { 1 } else { g.int_const(a, e)? } }
+
+fn size_of(g: Gen, t: Ty) -> u64 {
+    match t.b { .Der => g.types[t.d.to_u64()].size, .Cpx => t.k.to_u64() * 2, _ => t.k.to_u64() }
+}
+fn align_up(n: u64, al: u64) -> u64 { (n + al - 1) / al * al }
+
+fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
+    let nm = a.s(d)
+    let dt = DT { name: nm.clone(), scope: g.sc }
+    let hide = false
+    for at in a.rest(a.kid(d, 0), 0) {
+        if a.s(at) == "extends" {
+            let i = g.find(a.s(a.kid(at, 0)))
+            if i == 0 || g.syms[i.to_u64()].kind != .Type { fail bad(a, at, "parent type '${a.s(a.kid(at, 0))}' has not been declared") }
+            let p = g.syms[i.to_u64()].ix
+            let par = g.types[p.to_u64()].clone()
+            dt.parent = p
+            dt.fields = par.fields.clone()
+            dt.size = par.size
+            dt.init = par.init
+            dt.owns = par.owns
+            dt.fields.push(Field { name: par.name.clone(), ty: Ty { b: .Der, k: 0, d: p }, rank: 0, off: 0, size: par.size, lb: [], ext: [], alloc: false, ptr: false, len: 0, init: 0 })
+        }
+        if a.s(at) == "abstract" { fail bad(a, at, "abstract types are not supported") }
+        if a.s(at) == "private" { hide = true }
+    }
+    g.types.push(dt.clone())
+    let ix = g.types.len() - 1
+    let _ = enter(a, mut g, Sym { name: nm, kind: .Type, ix: ix.to_u32(), pos: a.pos(d), hidden: hide })?
+    for c in a.rest(a.kid(d, 1), 0) {
+        let sp = a.kid(c, 0)
+        let base = Sym { name: "", kind: .Var }
+        for at in a.rest(a.kid(c, 1), 0) { set_attr(a, mut base, at)? }
+        let ty = spec_type(a, mut g, sp)?
+        if a.s(sp) == "character" { set_len(a, mut base, a.kid(sp, 1)) }
+        if ty.b == .Der && ty.d.to_u64() == ix && !base.ptr && !base.alloc { fail bad(a, c, "component of the type being defined must be a POINTER or ALLOCATABLE") }
+        for x in a.rest(c, 2) {
+            let s = base.clone()
+            s.name = a.s(x)
+            entity(a, mut g, mut s, x)?
+            for f in dt.fields { if f.name == s.name { fail bad(a, x, "component '${s.name}' is already declared") } }
+            let len: i64 = match s.lenk {
+                .One => 1
+                .Expr => g.int_const(a, s.lenx)?
+                .Colon => -1
+                .Star => fail bad(a, x, "component length must be constant or deferred")
+            }
+            let f = Field { name: s.name.clone(), ty, rank: s.rank, off: 0, size: 0, lb: [], ext: [], alloc: s.alloc, ptr: s.ptr, len, init: s.init }
+            let al: u64 = 8
+            if s.alloc || s.ptr {
+                f.size = if s.rank > 0 { 16 + 24 * s.rank.to_u64() } else { 16 }
+                dt.init = true
+                if s.alloc { dt.owns = true }
+            } else {
+                if len < 0 { fail bad(a, x, "deferred-length component must be ALLOCATABLE") }
+                let n = if ty.b == .Chr { len.to_u64() } else { size_of(g, ty) }
+                al = match ty.b { .Der => 8, .Chr => 1, _ => ty.k.to_u64() }
+                if s.dims != 0 {
+                    for q in a.rest(s.dims, 0) {
+                        if a.s(q) != "" { fail bad(a, x, "component '${s.name}' needs constant bounds") }
+                        let lo = const_bound(a, mut g, a.kid(q, 0))?
+                        let hi = const_bound(a, mut g, a.kid(q, 1))?
+                        let ext = if hi < lo { 0 } else { hi - lo + 1 }
+                        f.lb.push(lo)
+                        f.ext.push(ext)
+                        n *= ext.to_u64()
+                    }
+                }
+                f.size = n
+                if ty.b == .Der {
+                    if g.types[ty.d.to_u64()].init { dt.init = true }
+                    if g.types[ty.d.to_u64()].owns { dt.owns = true }
+                }
+            }
+            if s.init != 0 { dt.init = true }
+            f.off = align_up(dt.size, al)
+            dt.size = f.off + f.size
+            dt.fields.push(move f)
+        }
+        g.types[ix] = dt.clone()
+    }
+    dt.size = align_up(dt.size, 8)
+    for b in a.rest(a.kid(d, 2), 0) {
+        dt.binds.push(Bound { name: a.s(b), target: a.s(a.kid(b, 0)), nopass: a.s(a.kid(b, 1)) == "nopass", pos: a.pos(b) })
+    }
+    g.types[ix] = move dt
+}
+
+// ---------------------------------------------------------------- program units
+
+fn new_proc(a: Ast, mut g: Gen, node: u32, host: u32, prefix: str) -> u32 {
+    let nm = a.s(node)
+    let p = Proc { name: nm.clone(), link: "@$prefix$nm", node, scope: 0, host }
+    for x in a.rest(a.kid(node, 6), 0) {
+        if a.s(x) == "elemental" { p.elemental = true }
+        if a.s(x) == "pure" { p.pure_ = true }
+    }
+    g.procs.push(move p)
+    (g.procs.len() - 1).to_u32()
+}
+
+/// Builds a procedure's scope and signature, and those of the procedures it contains.
+fn declare_proc(a: Ast, mut g: Gen, p: u32, up: u32) fails { Bad } {
+    let node = g.procs[p.to_u64()].node
+    let sc = g.scope(up, p)
+    g.procs[p.to_u64()].scope = sc
+    g.sc = sc
+    let subs = contained(a, mut g, node, p, "${g.procs[p.to_u64()].name}.")?
+    let args = a.rest(a.kid(node, 0), 0)
+    for x in args { if g.local(sc, a.s(x)) == 0 { let _ = g.define(sc, Sym { name: a.s(x), kind: .Var }) } }
+    let res = a.kid(node, 1)
+    if res != 0 {
+        let s = Sym { name: a.s(res), kind: .Var }
+        let sp = a.kid(node, 2)
+        let i = g.define(sc, move s)
+        if sp != 0 {
+            // The prefix may name a type the function itself declares or uses, so uses come first.
+            for d in a.rest(a.kid(node, 3), 0) { if a.k(d) == .Use { declare(a, mut g, d)? } }
+            g.syms[i.to_u64()].ty = spec_type(a, mut g, sp)?
+            g.syms[i.to_u64()].pos = a.pos(res)
+            if a.s(sp) == "character" {
+                let t = g.syms[i.to_u64()].clone()
+                set_len(a, mut t, a.kid(sp, 1))
+                g.syms[i.to_u64()] = move t
+            }
+        }
+    }
+    for d in a.rest(a.kid(node, 3), 0) { declare(a, mut g, d)? }
+    let ids: Vec<u32> = []
+    for x in args {
+        let i = g.local(sc, a.s(x))
+        let s = g.syms[i.to_u64()].clone()
+        if s.kind == .Proc {
+            s.kind = .Var
+            s.external = true
+        }
+        s.dummy = true
+        if s.ty.b == .None && !s.external { s.ty = implicit_type(a, g, x, s.name)? }
+        g.syms[i.to_u64()] = move s
+        ids.push(i)
+    }
+    g.procs[p.to_u64()].args = move ids
+    if res != 0 {
+        let i = g.local(sc, a.s(res))
+        g.syms[i.to_u64()].result = true
+        if g.syms[i.to_u64()].ty.b == .None { g.syms[i.to_u64()].ty = implicit_type(a, g, res, a.s(res))? }
+        g.procs[p.to_u64()].res = i
+    }
+    for i in g.scopes[sc.to_u64()].order.clone() {
+        let s = g.syms[i.to_u64()].clone()
+        if s.kind == .Var && s.ty.b == .None && !s.external {
+            let t = implicit_type(a, g, node, s.name)?
+            g.syms[i.to_u64()].ty = t
+        }
+    }
+    for q in subs {
+        g.sc = sc
+        declare_proc(a, mut g, q, sc)?
+    }
+    g.sc = sc
+}
+fn implicit_type(a: Ast, g: Gen, e: u32, name: str) -> Ty fails { Bad } {
+    if g.scopes[g.sc.to_u64()].strict { fail bad(a, e, "symbol '$name' has no declared type (IMPLICIT NONE is in effect)") }
+    let c = name.byte(0)
+    if c >= 'i' && c <= 'n' { INT4 } else { Ty { b: .Real, k: 4 } }
+}
+
+fn contained(a: Ast, mut g: Gen, node: u32, host: u32, prefix: str) -> Vec<u32> fails { Bad } {
+    let out: Vec<u32> = []
+    for x in a.rest(a.kid(node, 5), 0) {
+        if g.local(g.sc, a.s(x)) != 0 { fail bad(a, x, "procedure '${a.s(x)}' is already defined") }
+        let q = new_proc(a, mut g, x, host, prefix)
+        g.procs[q.to_u64()].body = true
+        let _ = g.define(g.sc, Sym { name: a.s(x), kind: .Proc, ix: q, pos: a.pos(x) })
+        out.push(q)
+    }
+    out
+}
+
+/// Declares every unit, returning the procedures to generate.
+fn declare_units(a: Ast, mut g: Gen, units: Vec<u32>) -> Vec<u32> fails { Bad } {
+    let tops: Vec<u32> = []
+    let main: u32 = 0
+    for u in units {
+        if a.k(u) == .Module { continue }
+        if a.k(u) == .Program {
+            if main != 0 { fail bad(a, u, "more than one main program") }
+            main = u
+        } else if g.externals.contains(a.s(u)) { fail bad(a, u, "procedure '${a.s(u)}' is already defined") }
+        let p = new_proc(a, mut g, u, 0, if a.k(u) == .Program { "main." } else { "ext." })
+        g.procs[p.to_u64()].body = true
+        if a.k(u) != .Program { g.externals.insert(a.s(u), p) }
+        tops.push(p)
+    }
+    let last = if units.len() > 0 { a.pos(units[units.len() - 1]) } else { 0 }
+    if main == 0 { fail Bad { pos: if last >> 48 == 0 { pos_of(1, 1, 1) } else { last }, msg: "no main program" } }
+    for u in units {
+        if a.k(u) != .Module { continue }
+        let nm = a.s(u)
+        if g.modules.contains(nm) { fail bad(a, u, "module '$nm' is already defined") }
+        let sc = g.scope(0, 0)
+        g.scopes[sc.to_u64()].module = true
+        g.sc = sc
+        let subs = contained(a, mut g, u, 0, "$nm.")?
+        for d in a.rest(a.kid(u, 3), 0) { declare(a, mut g, d)? }
+        for i in g.scopes[sc.to_u64()].order.clone() {
+            let s = g.syms[i.to_u64()].clone()
+            if s.kind == .Var && s.ty.b == .None && !s.external { g.syms[i.to_u64()].ty = implicit_type(a, g, u, s.name)? }
+        }
+        for q in subs {
+            g.sc = sc
+            declare_proc(a, mut g, q, sc)?
+            tops.push(q)
+        }
+        visibility(a, mut g, u, sc)?
+        g.modules.insert(nm, sc)
+    }
+    for p in tops.clone() {
+        if g.procs[p.to_u64()].scope == 0 { declare_proc(a, mut g, p, 0)? }
+    }
+    tops
+}
+
+fn visibility(a: Ast, mut g: Gen, u: u32, sc: u32) fails { Bad } {
+    let shown: Set<str> = Set.new()
+    let all = false
+    for d in a.rest(a.kid(u, 3), 0) {
+        if a.k(d) == .Decl {
+            for at in a.rest(a.kid(d, 1), 0) { if a.s(at) == "public" { for x in a.rest(d, 2) { let _ = shown.insert(a.s(x)) } } }
+        }
+        if a.k(d) == .TypeDef {
+            for at in a.rest(a.kid(d, 0), 0) { if a.s(at) == "public" { let _ = shown.insert(a.s(d)) } }
+        }
+        if a.k(d) != .AttrStmt { continue }
+        let w = a.s(a.kid(d, 0))
+        if w != "private" && w != "public" { continue }
+        if a.n[d.to_u64()].kids.len() == 1 { all = w == "private" }
+        for x in a.rest(d, 1) {
+            let i = g.local(sc, a.s(x))
+            if i == 0 { fail bad(a, x, "symbol '${a.s(x)}' is not declared in this module") }
+            if w == "private" { g.syms[i.to_u64()].hidden = true } else { let _ = shown.insert(a.s(x)) }
+        }
+    }
+    if !all { return }
+    for i in g.scopes[sc.to_u64()].order.clone() {
+        if !shown.contains(g.syms[i.to_u64()].name) { g.syms[i.to_u64()].hidden = true }
+    }
+}
+
+// ---------------------------------------------------------------- storage
+
+fn Gen.i64_of(mut g: Gen, v: Val) -> str {
+    if v.ty.k == 8 || lit(v.v) is .Some(_) { return v.v.clone() }
+    g.op("sext ${lt(v.ty)} ${v.v} to i64")
+}
+
+/// Writes `x` to a fresh descriptor in the caller's frame.
+fn Gen.desc(mut g: Gen, x: Arr) -> str {
+    let p = g.slot("[${16 + 24 * x.ext.len()} x i8]")
+    g.set_desc(p, x)
+    p
+}
+fn Gen.set_desc(mut g: Gen, p: str, x: Arr) {
+    g.ln("store ptr ${x.base}, ptr $p$DESC")
+    let q = g.gep(p, "8")
+    g.ln("store i64 ${x.el}, ptr $q$DESC")
+    for r in 0..x.ext.len() {
+        let vs: [str; 3] = [x.lb[r].clone(), x.ext[r].clone(), x.st[r].clone()]
+        for f in 0..3u64 {
+            let q = g.gep(p, "${16 + 24 * r + 8 * f}")
+            g.ln("store i64 ${vs[f]}, ptr $q$DESC")
+        }
+    }
+}
+fn Gen.word(mut g: Gen, p: str, off: u64) -> str {
+    let q = g.gep(p, "$off")
+    g.op("load i64, ptr $q$DESC")
+}
+fn Gen.read_desc(mut g: Gen, ty: Ty, p: str, rank: u32) -> Arr {
+    let x = Arr { ty, base: g.op("load ptr, ptr $p$DESC"), el: "" }
+    x.el = if ty.b == .Chr { g.word(p, 8) } else { "${size_of(g, ty)}" }
+    for r in 0..rank.to_u64() {
+        x.lb.push(g.word(p, 16 + 24 * r))
+        x.ext.push(g.word(p, 24 + 24 * r))
+        x.st.push(g.word(p, 32 + 24 * r))
+    }
+    x
+}
+
+/// Runs `Fn`-switching work for code that must execute once at program start.
+fn Gen.enter_init(mut g: Gen) -> Fn {
+    let cur = g.f.proc
+    std.mem.replace(mut g.f, Fn.new(cur))
+}
+fn Gen.leave_init(mut g: Gen, move saved: Fn) {
+    let f = std.mem.replace(mut g.f, move saved)
+    if f.body.len() == 0 { return }
+    g.ninit += 1
+    g.out.push_str("define internal void @init.${g.ninit}() {\nentry:\n")
+    g.out.push_bytes(f.ents.view_of())
+    if f.used || f.ptmp { g.out.push_str("  %m = call i64 @frt_mark($ST)\n") }
+    g.out.push_str("  br label %start\nstart:\n")
+    g.out.push_bytes(f.body.view_of())
+    if f.used || f.ptmp { g.out.push_str("  call void @frt_release($ST, i64 %m)\n") }
+    g.out.push_str("  ret void\n}\n")
+}
+
+/// Shape of a declared array as operands, given its bounds expressions.
+fn bounds(a: Ast, mut g: Gen, s: Sym, mut x: Arr) fails { Bad } {
+    let st = x.el.clone()
+    let ds = a.rest(s.dims, 0)
+    for d in ds {
+        let lo = "1"
+        if a.kid(d, 0) != 0 { lo = int_arg(a, mut g, a.kid(d, 0))? }
+        x.lb.push(lo.clone())
+        x.st.push(st.clone())
+        if a.s(d) == "*" {
+            if s.param && ds.len() == 1 {
+                let n = ty_len(a, mut g, s.init)?
+                x.ext.push("$n")
+            } else {
+                x.open_end = true
+                x.ext.push("1")
+            }
+            continue
+        }
+        if a.s(d) == ":" { fail Bad { pos: s.pos, msg: "assumed-shape array '${s.name}' must be a dummy argument" } }
+        let hi = int_arg(a, mut g, a.kid(d, 1))?
+        let n = g.sub(hi, lo)
+        n = g.add(n, "1")
+        n = g.pos0(n)
+        st = g.mul(st, n)
+        x.ext.push(n)
+    }
+}
+/// Item count of the constructor initializing an implied-shape constant.
+fn ty_len(a: Ast, mut g: Gen, e: u32) -> i64 fails { Bad } {
+    if a.k(e) != .Arr { fail bad(a, e, "implied-shape constant needs an array constructor") }
+    let n: i64 = 0
+    for x in a.rest(e, 1) {
+        if a.k(x) == .ImpDo || ty_of(a, mut g, x)?.r != 0 { fail bad(a, x, "implied-shape constant needs scalar items") }
+        n += 1
+    }
+    n
+}
+fn int_arg(a: Ast, mut g: Gen, e: u32) -> str fails { Bad } {
+    if cint(a, mut g, e)? is .Some(v) { return "$v" }
+    let v = ev(a, mut g, e, [])?
+    if v.ty.b != .Int { fail bad(a, e, "expected an INTEGER expression, not ${g.ty_name(v.ty)}") }
+    g.i64_of(v)
+}
+
+fn char_len(a: Ast, mut g: Gen, s: Sym) -> str fails { Bad } {
+    if s.ty.b != .Chr { return "0" }
+    match s.lenk {
+        .One => "1"
+        .Expr => {
+            let n = int_arg(a, mut g, s.lenx)?
+            g.pos0(n)
+        }
+        .Star => {
+            if !s.param { fail Bad { pos: s.pos, msg: "assumed-length character '${s.name}' must be a dummy argument or a constant" } }
+            if cstr(a, mut g, s.init)? is .Some(t) { return "${t.len()}" }
+            if a.k(s.init) == .Arr {
+                if cstr(a, mut g, a.kid(s.init, 1))? is .Some(t) { return "${t.len()}" }
+                let sp = a.kid(s.init, 0)
+                if sp != 0 && a.kid(sp, 1) != 0 { return int_arg(a, mut g, a.kid(sp, 1))? }
+            }
+            fail Bad { pos: s.pos, msg: "cannot determine the length of '${s.name}'" }
+        }
+        .Colon => {
+            if !s.alloc && !s.ptr { fail Bad { pos: s.pos, msg: "deferred-length '${s.name}' must be ALLOCATABLE or a POINTER" } }
+            "0"
+        }
+    }
+}
+
+fn product(mut g: Gen, x: Arr) -> str {
+    let n = "1"
+    for e in x.ext { n = g.mul(n, e) }
+    n
+}
+
+/// Fills default initial values and null pointers for one object of derived type `d`.
+fn init_der(a: Ast, mut g: Gen, d: u32, p: str) fails { Bad } {
+    let dt = g.types[d.to_u64()].clone()
+    if !dt.init { return }
+    g.zero(p, "${dt.size}")
+    let save = g.sc
+    g.sc = dt.scope
+    for f in dt.fields {
+        if f.name == "" || f.alloc || f.ptr { continue }
+        let q = g.gep(p, "${f.off}")
+        if f.ty.b == .Der && f.init == 0 {
+            if !g.types[f.ty.d.to_u64()].init || (dt.parent != 0 && f.name == g.types[dt.parent.to_u64()].name) { continue }
+            let n: i64 = 1
+            for e in f.ext { n *= e }
+            let sz = size_of(g, f.ty).to_i64()
+            for i in 0..n {
+                let r = g.gep(q, "${i * sz}")
+                init_der(a, mut g, f.ty.d, r)?
+            }
+        }
+        if f.init == 0 { continue }
+        if f.rank == 0 {
+            let v = ev(a, mut g, f.init, [])?
+            let w = convert(a, mut g, v, f.ty, f.init)?
+            g.store(f.ty, q, "${f.len}", w)
+        } else {
+            let x = field_arr(g, f, q)
+            fill(a, mut g, x, f.init, "${f.len}")?
+        }
+    }
+    g.sc = save
+}
+fn init_elems(a: Ast, mut g: Gen, x: Arr) fails { Bad } {
+    if x.ty.b != .Der || !g.types[x.ty.d.to_u64()].init { return }
+    let ix = g.open_loops(x.ext)
+    let p = g.elem(x, ix)
+    init_der(a, mut g, x.ty.d, p)?
+    g.close_loops(x.ext.len())
+}
+
+fn field_arr(g: Gen, f: Field, p: str) -> Arr {
+    let el: i64 = if f.ty.b == .Chr { f.len } else { size_of(g, f.ty).to_i64() }
+    let x = Arr { ty: f.ty, base: p.clone(), el: "$el" }
+    let st = el
+    for r in 0..f.ext.len() {
+        x.lb.push("${f.lb[r]}")
+        x.ext.push("${f.ext[r]}")
+        x.st.push("$st")
+        st *= f.ext[r]
+    }
+    x
+}
+
+/// Assigns expression `e` (scalar or conformable array) to every element of `x`.
+fn fill(a: Ast, mut g: Gen, x: Arr, e: u32, len: str) fails { Bad } {
+    prep(a, mut g, e)?
+    let ix = g.open_loops(x.ext)
+    let v = ev(a, mut g, e, ix)?
+    let w = convert(a, mut g, v, x.ty, e)?
+    let p = g.elem(x, ix)
+    g.store(x.ty, p, len, w)
+    g.close_loops(x.ext.len())
+}
+
+/// Storage of a symbol in the current function, creating or importing it on first use.
+fn stor(a: Ast, mut g: Gen, i: u32) -> Stor fails { Bad } {
+    let s = g.syms[i.to_u64()].clone()
+    let owner = g.scopes[s.scope.to_u64()].proc
+    if !s.live {
+        if owner == g.f.proc || s.param || s.save || g.scopes[s.scope.to_u64()].module || s.init != 0 { make_live(a, mut g, i)? }
+        else { fail Bad { pos: s.pos, msg: "'${s.name}' is not available here" } }
+        s = g.syms[i.to_u64()].clone()
+    }
+    if s.glob || owner == g.f.proc { return s.at }
+    if g.f.imp.get_cloned(i) is .Some(x) { return x }
+    // A host procedure's variable: load its address from the frame passed in %host.
+    let off = s.slot.to_u64() * 16
+    let q = g.ent("getelementptr i8, ptr %host, i64 $off")
+    let ad = g.ent("load ptr, ptr $q$DESC")
+    let q2 = g.ent("getelementptr i8, ptr %host, i64 ${off + 8}")
+    let ln = g.ent("load ${if s.external { "ptr" } else { "i64" }}, ptr $q2$DESC")
+    let r = Stor { addr: ad.clone(), len: ln }
+    if s.rank > 0 && !s.alloc && !s.ptr {
+        let body = std.mem.replace(mut g.f.body, std.bytes.Bytes.new())
+        let term = g.f.term
+        g.f.term = false
+        let x = g.read_desc(s.ty, ad, s.rank)
+        let ds = a.rest(s.dims, 0)
+        if s.dims != 0 && a.s(ds[ds.len() - 1]) == "*" && !s.param { x.open_end = true }
+        r.arr = .Some(move x)
+        let loads = std.mem.replace(mut g.f.body, move body)
+        g.f.ents.push_bytes(loads.view_of())
+        g.f.term = term
+    }
+    g.f.imp.insert(i, r.clone())
+    r
+}
+
+fn make_live(a: Ast, mut g: Gen, i: u32) fails { Bad } {
+    let s = g.syms[i.to_u64()].clone()
+    let save_sc = g.sc
+    g.sc = s.scope
+    let owner = g.scopes[s.scope.to_u64()].proc
+    let is_main = owner != 0 && a.k(g.procs[owner.to_u64()].node) == .Program
+    let in_mod = g.scopes[s.scope.to_u64()].module
+    let fixed = !s.alloc && !s.ptr
+    let r = Stor {}
+    let glob = in_mod || s.save || s.param || (s.init != 0 && !s.dummy)
+    let cn: Option<i64> = .None
+    if s.rank > 0 && fixed && !s.dummy && !s.result { cn = const_size(a, mut g, i)? }
+    if is_main && cn is .Some(_) && (s.ty.b != .Chr || s.lenk != .Expr || cint(a, mut g, s.lenx)? is .Some(_)) { glob = true }
+    if glob {
+        let saved = g.enter_init()
+        g.nglob += 1
+        let nm = "@v${g.nglob}.${s.name}"
+        r.addr = nm.clone()
+        let size = ""
+        r.len = char_len(a, mut g, s)?
+        if !fixed {
+            size = "${if s.rank > 0 { 16 + 24 * s.rank } else { 16 }}"
+        } else {
+            let el = if s.ty.b == .Chr { r.len.clone() } else { "${size_of(g, s.ty)}" }
+            size = el.clone()
+            if s.rank > 0 {
+                let x = Arr { ty: s.ty, base: nm.clone(), el }
+                bounds(a, mut g, s, mut x)?
+                size = g.mul(product(mut g, x), x.el)
+                r.arr = .Some(move x)
+            }
+        }
+        if !(lit(size) is .Some(_)) { fail Bad { pos: s.pos, msg: "'${s.name}' needs constant bounds here" } }
+        g.glob.push_str("$nm = internal global [$size x i8] zeroinitializer, align 16\n")
+        g.syms[i.to_u64()].glob = true
+        g.syms[i.to_u64()].live = true
+        g.syms[i.to_u64()].at = r.clone()
+        if fixed {
+            if r.arr is .Some(x) {
+                if s.init != 0 { fill(a, mut g, x, s.init, r.len)? } else { init_elems(a, mut g, x)? }
+            } else {
+                if s.ty.b == .Der { init_der(a, mut g, s.ty.d, nm)? }
+                if s.init != 0 {
+                    let v = ev(a, mut g, s.init, [])?
+                    let w = convert(a, mut g, v, s.ty, s.init)?
+                    g.store(s.ty, nm, r.len, w)
+                }
+            }
+        }
+        g.leave_init(move saved)
+        g.sc = save_sc
+        return
+    }
+    let early = false
+    if s.dummy {
+        r = dummy_stor(a, mut g, i, s)?
+    } else if s.external {
+        fail Bad { pos: s.pos, msg: "external procedure '${s.name}' is not defined" }
+    } else if s.result && s.ty.b == .Der && s.rank == 0 && fixed {
+        r.addr = "%res"
+        init_der(a, mut g, s.ty.d, "%res")?
+    } else if !fixed {
+        let n = if s.rank > 0 { 16 + 24 * s.rank } else { 16 }
+        r.addr = g.slot("[$n x i8]")
+        g.zero(r.addr, "$n")
+        if s.lenk != .Colon { r.len = char_len(a, mut g, s)? }
+    } else if s.rank > 0 {
+        r.len = char_len(a, mut g, s)?
+        let x = Arr { ty: s.ty, base: "", el: if s.ty.b == .Chr { r.len.clone() } else { "${size_of(g, s.ty)}" } }
+        bounds(a, mut g, s, mut x)?
+        let n = g.mul(product(mut g, x), x.el)
+        if s.result {
+            x.base = g.op("call ptr @malloc(i64 ${g.add(n, "1")})")
+        } else if lit(n) is .Some(c) && c <= 65536 {
+            x.base = g.slot("[${if c < 1 { 1 } else { c }} x i8]")
+        } else {
+            g.f.ptmp = true
+            x.base = g.op("call ptr @frt_tmp($ST, i64 $n)")
+        }
+        init_elems(a, mut g, x)?
+        r.arr = .Some(move x)
+    } else if s.ty.b == .Chr {
+        r.len = char_len(a, mut g, s)?
+        if s.result {
+            r.addr = g.op("call ptr @malloc(i64 ${g.add(r.len, "1")})")
+        } else if lit(r.len) is .Some(c) {
+            r.addr = g.slot("[${if c < 1 { 1 } else { c }} x i8]")
+        } else {
+            g.f.ptmp = true
+            r.addr = g.op("call ptr @frt_tmp($ST, i64 ${r.len})")
+        }
+    } else if s.ty.b == .Der {
+        r.addr = g.slot("[${size_of(g, s.ty)} x i8]")
+        init_der(a, mut g, s.ty.d, r.addr)?
+    } else {
+        r.addr = g.slot(lt(s.ty))
+        early = true
+    }
+    // Procedures with internal procedures publish their variables through %frame.
+    if owner != 0 && s.scope == g.procs[owner.to_u64()].scope && a.n[a.kid(g.procs[owner.to_u64()].node, 5).to_u64()].kids.len() > 0 {
+        let off = s.slot.to_u64() * 16
+        let ad = r.addr.clone()
+        if r.arr is .Some(x) { ad = g.desc(x) }
+        let lt_ = if s.external { "ptr" } else { "i64" }
+        if early {
+            let q = g.ent("getelementptr i8, ptr %frame, i64 $off")
+            g.f.ents.push_str("  store ptr $ad, ptr $q$DESC\n")
+        } else {
+            let q = g.gep("%frame", "$off")
+            g.ln("store ptr $ad, ptr $q$DESC")
+            let q2 = g.gep("%frame", "${off + 8}")
+            g.ln("store $lt_ ${r.len}, ptr $q2$DESC")
+        }
+    }
+    g.syms[i.to_u64()].at = move r
+    g.syms[i.to_u64()].live = true
+    g.sc = save_sc
+}
+
+fn arg_index(g: Gen, i: u32) -> u64 {
+    let p = g.procs[g.scopes[g.syms[i.to_u64()].scope.to_u64()].proc.to_u64()].args.view_of()
+    for j in 0..p.len() { if p[j] == i { return j } }
+    0
+}
+
+fn dummy_stor(a: Ast, mut g: Gen, i: u32, s: Sym) -> Stor fails { Bad } {
+    let j = arg_index(g, i)
+    let r = Stor { addr: "%a$j" }
+    if s.external {
+        r.len = "%h$j"
+        return r
+    }
+    if s.alloc || s.ptr {
+        if s.out && s.alloc && !s.opt {
+            let p = g.op("load ptr, ptr %a$j$DESC")
+            g.ln("call void @free(ptr $p)")
+            g.ln("store ptr null, ptr %a$j$DESC")
+        }
+        if s.lenk != .Colon && s.lenk != .Star { r.len = char_len(a, mut g, s)? } else if s.lenk == .Star { r.len = if s.rank > 0 { "" } else { "%l$j" } }
+        return r
+    }
+    if s.rank == 0 {
+        if s.ty.b == .Chr { r.len = if s.lenk == .Star { "%l$j" } else { char_len(a, mut g, s)? } }
+        if s.value {
+            let t = g.slot(if s.ty.b == .Der || s.ty.b == .Chr { "[${if s.ty.b == .Chr { 1 } else { size_of(g, s.ty) }} x i8]" } else { lt(s.ty) })
+            let v = g.load(s.ty, r.addr, r.len)
+            if s.ty.b == .Der { g.zero(t, "${size_of(g, s.ty)}") }
+            g.store(s.ty, t, r.len, v)
+            r.addr = t
+        }
+        if s.out && s.ty.b == .Der && !s.opt { init_der(a, mut g, s.ty.d, r.addr)? }
+        return r
+    }
+    let d = r.addr.clone()
+    if s.opt {
+        let c = g.op("icmp eq ptr $d, null")
+        d = g.op("select i1 $c, ptr @nodesc, ptr $d")
+    }
+    let ds = a.rest(s.dims, 0)
+    if s.ty.b == .Chr { r.len = if s.lenk == .Star { g.word(d, 8) } else { char_len(a, mut g, s)? } }
+    let x = Arr { ty: s.ty, base: g.op("load ptr, ptr $d$DESC"), el: if s.ty.b == .Chr { r.len.clone() } else { "${size_of(g, s.ty)}" } }
+    if a.s(ds[0]) == ":" {
+        for q in 0..ds.len() {
+            let lo = "1"
+            if a.kid(ds[q], 0) != 0 { lo = int_arg(a, mut g, a.kid(ds[q], 0))? }
+            x.lb.push(lo)
+            x.ext.push(g.word(d, 24 + 24 * q))
+            x.st.push(g.word(d, 32 + 24 * q))
+        }
+    } else { bounds(a, mut g, s, mut x)? }
+    r.arr = .Some(move x)
+    r
+}
+
+// ---------------------------------------------------------------- procedures
+
+fn param_list(a: Ast, g: Gen, p: u32) -> str {
+    let out = "ptr %host"
+    let r = g.ret(p)
+    if ret_type(g, p) == "void" && r.ty.b != .None { out.push(", ptr %res") }
+    let args = g.procs[p.to_u64()].args.clone()
+    for j in 0..args.len() {
+        let s = g.syms[args[j].to_u64()].clone()
+        out.push(", ptr %a$j")
+        if s.external { out.push(", ptr %h$j") }
+        else if s.ty.b == .Chr && s.rank == 0 { out.push(", i64 %l$j") }
+    }
+    out
+}
+/// LLVM return type; character, derived and array results go through `%res`.
+fn ret_type(g: Gen, p: u32) -> str {
+    let i = g.procs[p.to_u64()].res
+    if i == 0 { return "void" }
+    let s = g.syms[i.to_u64()].clone()
+    if s.rank > 0 { return "void" }
+    if s.ptr { return "ptr" }
+    if s.ty.b == .Chr || s.ty.b == .Der { "void" } else { rt(s.ty) }
+}
+
+fn gen_proc(a: Ast, mut g: Gen, p: u32) fails { Bad } {
+    let pr = g.procs[p.to_u64()].clone()
+    let saved = std.mem.replace(mut g.f, Fn.new(p))
+    g.sc = pr.scope
+    let subs = a.rest(a.kid(pr.node, 5), 0)
+    let is_main = a.k(pr.node) == .Program
+    // Scalars first: array bounds may depend on them.
+    for i in pr.args { if g.syms[i.to_u64()].rank == 0 { let _ = stor(a, mut g, i)? } }
+    for i in pr.args { let _ = stor(a, mut g, i)? }
+    let data = g.scopes[pr.scope.to_u64()].data.clone()
+    for d in data { mark_data(a, mut g, d)? }
+    let k: u64 = 0
+    while k < g.scopes[pr.scope.to_u64()].order.len() {
+        let i = g.scopes[pr.scope.to_u64()].order[k]
+        let s = g.syms[i.to_u64()].clone()
+        if s.kind == .Var && !s.param && !(s.external && !s.dummy) { let _ = stor(a, mut g, i)? }
+        k += 1
+    }
+    for d in data { gen_data(a, mut g, d)? }
+    let body = a.kid(pr.node, 4)
+    block(a, mut g, body)?
+    g.place("ret")
+    let rv = ""
+    if pr.res != 0 {
+        let s = g.syms[pr.res.to_u64()].clone()
+        let q = s.at.clone()
+        if s.rank > 0 {
+            if q.arr is .Some(x) { g.set_desc("%res", x) } else { g.memcpy("%res", q.addr, "${16 + 24 * s.rank}") }
+        } else if s.ptr {
+            rv = g.op("load ptr, ptr ${q.addr}$DESC")
+        } else if s.ty.b == .Chr {
+            if s.alloc { g.memcpy("%res", q.addr, "16") } else {
+                g.ln("store ptr ${q.addr}, ptr %res$DESC")
+                let l = g.gep("%res", "8")
+                g.ln("store i64 ${q.len}, ptr $l$DESC")
+            }
+        } else if s.alloc {
+            fail Bad { pos: s.pos, msg: "scalar ALLOCATABLE function results are not supported" }
+        } else if s.ty.b != .Der {
+            rv = g.load(s.ty, q.addr, "0").v
+        }
+    }
+    if !is_main {
+        for i in g.scopes[pr.scope.to_u64()].order.clone() {
+            let s = g.syms[i.to_u64()].clone()
+            // ponytail: allocatable components of local derived types are leaked; free them recursively if it matters.
+            if s.kind == .Var && s.alloc && !s.dummy && !s.result && !s.glob && s.live {
+                let q = g.op("load ptr, ptr ${s.at.addr}$DESC")
+                g.ln("call void @free(ptr $q)")
+            }
+        }
+    }
+    let rty = ret_type(g, p)
+    let f = std.mem.replace(mut g.f, move saved)
+    let o = "define internal $rty ${pr.link}(${param_list(a, g, p)}) {\nentry:\n"
+    if subs.len() > 0 { o.push("  %frame = alloca [${g.scopes[pr.scope.to_u64()].order.len() * 16 + 16} x i8], align 8\n") }
+    g.out.push_str(o)
+    g.out.push_bytes(f.ents.view_of())
+    if f.ptmp { g.out.push_str("  %mark = call i64 @frt_mark($ST)\n") }
+    g.out.push_str("  br label %start\nstart:\n")
+    g.out.push_bytes(f.body.view_of())
+    if f.ptmp { g.out.push_str("  call void @frt_release($ST, i64 %mark)\n") }
+    g.out.push_str(if rv == "" { "  ret void\n}\n" } else { "  ret $rty $rv\n}\n" })
+    for i in g.scopes[pr.scope.to_u64()].order.clone() {
+        let s = g.syms[i.to_u64()].clone()
+        if s.kind == .Proc && g.procs[s.ix.to_u64()].host == p { gen_proc(a, mut g, s.ix)? }
+    }
+}
+
+/// DATA-initialized variables are static.
+fn mark_data(a: Ast, mut g: Gen, d: u32) fails { Bad } {
+    let ls = a.rest(d, 0)
+    for j in 0..ls.len() / 2 {
+        for o in a.rest(ls[j * 2], 0) {
+            let r = o
+            while a.k(r) == .ImpDo { r = a.kid(r, 4) }
+            while a.k(r) == .Call { r = a.kid(r, 0) }
+            if a.k(r) != .Name { fail bad(a, o, "unsupported DATA object") }
+            let i = Gen.var(a, mut g, r)?
+            g.syms[i.to_u64()].save = true
+        }
+    }
+}
+fn gen_data(a: Ast, mut g: Gen, d: u32) fails { Bad } {
+    let saved = g.enter_init()
+    let ls = a.rest(d, 0)
+    for j in 0..ls.len() / 2 {
+        // Expand `n*value` repeats into (count, node) pairs.
+        let cnt: Vec<i64> = []
+        let val: Vec<u32> = []
+        for v in a.rest(ls[j * 2 + 1], 0) {
+            if a.k(v) == .Bin && a.s(v) == "repeat" {
+                cnt.push(g.int_const(a, a.kid(v, 0))?)
+                val.push(a.kid(v, 1))
+            } else {
+                cnt.push(1)
+                val.push(v)
+            }
+        }
+        let at: u64 = 0
+        for o in a.rest(ls[j * 2], 0) {
+            if a.k(o) == .ImpDo { fail bad(a, o, "implied DO in DATA is not supported") }
+            let t = ty_of(a, mut g, o)?
+            let q = des(a, mut g, o)?
+            let n: i64 = 1
+            if t.r > 0 { n = lit(product(mut g, q.arr)) ?? -1 }
+            if n < 0 { fail bad(a, o, "DATA object needs constant shape") }
+            for i in 0..n {
+                while at < cnt.len() && cnt[at] == 0 { at += 1 }
+                if at == cnt.len() { fail bad(a, o, "DATA statement has fewer values than variables") }
+                cnt[at] -= 1
+                let v = ev(a, mut g, val[at], [])?
+                let w = convert(a, mut g, v, t.ty, val[at])?
+                let p = q.addr.clone()
+                if t.r > 0 {
+                    // Element i in array order; each subscript follows from the extents.
+                    let rest = i
+                    let off: i64 = 0
+                    for r in 0..q.arr.ext.len() {
+                        let e = lit(q.arr.ext[r]) ?? 1
+                        off += rest % e * (lit(q.arr.st[r]) ?? 0)
+                        rest = rest / e
+                    }
+                    p = g.gep(q.arr.base, "$off")
+                }
+                g.store(t.ty, p, if t.r > 0 { q.arr.el } else { q.len }, w)
+            }
+        }
+        while at < cnt.len() && cnt[at] == 0 { at += 1 }
+        if at != cnt.len() { fail bad(a, d, "DATA statement has more values than variables") }
+    }
+    g.leave_init(move saved)
+}

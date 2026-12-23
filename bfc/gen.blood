@@ -1,0 +1,940 @@
+/// Code generator core: types, symbols, scopes, constant evaluation, typing and IR emission.
+namespace bfc
+
+@derive(Copy, Eq)
+pub enum B { None, Int, Real, Log, Chr, Cpx, Der, Proc }
+
+/// `k` is the kind in bytes; `d` indexes `Gen.types` for derived types.
+@derive(Copy, Eq)
+pub struct Ty { b: B, k: u32 = 0, d: u32 = 0 }
+
+/// A type with a rank.
+@derive(Copy, Eq)
+pub struct TR { ty: Ty, r: u32 }
+
+/// A scalar value. LOGICAL values are `i1`; CHARACTER and derived values are addresses.
+pub struct Val { ty: Ty, v: str, len: str = "0" }
+
+/// A strided view of an array; every string is an `i64` operand except `base`, a `ptr`.
+pub struct Arr {
+    ty: Ty
+    base: str
+    el: str
+    lb: Vec<str> = []
+    ext: Vec<str> = []
+    st: Vec<str> = []
+    /// The last extent is unknown (assumed size).
+    open_end: bool = false
+}
+
+/// Where a variable lives. `addr` is the value, or for allocatables and pointers the slot holding it.
+pub struct Stor { addr: str = "", len: str = "0", arr: Option<Arr> = .None }
+
+@derive(Copy, Eq)
+pub enum S { Var, Proc, Generic, Type }
+
+@derive(Copy, Eq)
+pub enum LenK { One, Expr, Star, Colon }
+
+pub struct Sym {
+    name: str
+    kind: S
+    ty: Ty = Ty { b: .None }
+    rank: u32 = 0
+    scope: u32 = 0
+    pos: u64 = 0
+    dims: u32 = 0
+    lenk: LenK = .One
+    lenx: u32 = 0
+    init: u32 = 0
+    param: bool = false
+    alloc: bool = false
+    ptr: bool = false
+    target: bool = false
+    opt: bool = false
+    value: bool = false
+    save: bool = false
+    dummy: bool = false
+    result: bool = false
+    class: bool = false
+    ro: bool = false
+    out: bool = false
+    inout: bool = false
+    hidden: bool = false
+    external: bool = false
+    /// Procedure or type index; for Generic an index into `Gen.generics`.
+    ix: u32 = 0
+    slot: u32 = 0
+    glob: bool = false
+    live: bool = false
+    at: Stor = Stor {}
+}
+
+pub struct Scope {
+    names: Map<str, u32>
+    up: u32
+    proc: u32
+    strict: bool = false
+    module: bool = false
+    order: Vec<u32> = []
+    data: Vec<u32> = []
+}
+
+pub struct Proc {
+    name: str
+    link: str
+    node: u32
+    scope: u32
+    host: u32 = 0
+    args: Vec<u32> = []
+    res: u32 = 0
+    elemental: bool = false
+    pure_: bool = false
+    /// Known only through EXTERNAL: any arguments are accepted.
+    implicit: bool = false
+    body: bool = false
+}
+
+pub struct Field {
+    name: str
+    ty: Ty
+    rank: u32
+    off: u64
+    size: u64
+    lb: Vec<i64>
+    ext: Vec<i64>
+    alloc: bool
+    ptr: bool
+    /// Character length; -1 when deferred.
+    len: i64
+    init: u32
+}
+pub struct Bound { name: str, target: str, nopass: bool, pos: u64 }
+pub struct DT {
+    name: str
+    scope: u32
+    fields: Vec<Field> = []
+    binds: Vec<Bound> = []
+    size: u64 = 0
+    parent: u32 = 0
+    init: bool = false
+    owns: bool = false
+}
+
+pub struct Loop { name: str, exit: str, cycle: str, is_do: bool }
+
+/// Per-function emission state.
+pub struct Fn {
+    ents: std.bytes.Bytes
+    body: std.bytes.Bytes
+    n: u64 = 0
+    term: bool = false
+    used: bool = false
+    ptmp: bool = false
+    imp: Map<u32, Stor>
+    loops: Vec<Loop> = []
+    nest: Vec<Nest> = []
+    proc: u32 = 0
+    vals: Map<u32, Val>
+    arrs: Map<u32, Arr>
+}
+pub fn Fn.new(proc: u32) -> Fn {
+    Fn { ents: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), imp: Map.new(), proc, vals: Map.new(), arrs: Map.new() }
+}
+
+pub struct Gen {
+    out: std.bytes.Bytes
+    glob: std.bytes.Bytes
+    f: Fn
+    syms: Vec<Sym>
+    scopes: Vec<Scope>
+    sc: u32
+    procs: Vec<Proc>
+    types: Vec<DT>
+    generics: Vec<Vec<u32>>
+    modules: Map<str, u32>
+    externals: Map<str, u32>
+    tys: Vec<Option<TR>>
+    strs: Map<str, str>
+    decls: Set<str>
+    nglob: u64
+    ninit: u64
+    checks: bool
+}
+
+pub fn Gen.new(nodes: u64, checks: bool) -> Gen {
+    let tys: Vec<Option<TR>> = Vec.with_capacity(nodes)
+    for _ in 0..nodes { tys.push(.None) }
+    Gen {
+        out: std.bytes.Bytes.new(), glob: std.bytes.Bytes.new(), f: Fn.new(0),
+        syms: [Sym { name: "", kind: .Var }], scopes: [Scope { names: Map.new(), up: 0, proc: 0 }], sc: 0,
+        procs: [Proc { name: "", link: "", node: 0, scope: 0 }], types: [DT { name: "", scope: 0 }], generics: [],
+        modules: Map.new(), externals: Map.new(), tys, strs: Map.new(), decls: Set.new(), nglob: 0, ninit: 0, checks,
+    }
+}
+
+pub const INT4: Ty = Ty { b: .Int, k: 4, d: 0 }
+pub const INT8: Ty = Ty { b: .Int, k: 8, d: 0 }
+pub const LOG4: Ty = Ty { b: .Log, k: 4, d: 0 }
+pub const CHR: Ty = Ty { b: .Chr, k: 1, d: 0 }
+/// The runtime state argument every library call starts with.
+pub const ST: str = "ptr @st, i64 200"
+
+pub fn bad(a: Ast, e: u32, msg: str) -> Bad { Bad { pos: a.pos(e), msg: msg.clone() } }
+
+fn Gen.ty_name(g: Gen, t: Ty) -> str {
+    match t.b {
+        .Int => "INTEGER(${t.k})", .Real => "REAL(${t.k})", .Log => "LOGICAL(${t.k})", .Chr => "CHARACTER",
+        .Cpx => "COMPLEX(${t.k})", .Der => "TYPE(${g.types[t.d.to_u64()].name})", .Proc => "PROCEDURE", .None => "nothing",
+    }
+}
+
+// ---------------------------------------------------------------- IR emission
+
+/// Appends an instruction line, opening an unreachable block after a terminator.
+fn Gen.ln(mut g: Gen, s: str) {
+    if g.f.term {
+        g.f.n += 1
+        g.f.body.push_str("dead${g.f.n}:\n")
+        g.f.term = false
+    }
+    g.f.body.push_str("  ")
+    g.f.body.push_str(s)
+    g.f.body.push_byte('\n')
+}
+fn Gen.fresh(mut g: Gen) -> str {
+    g.f.n += 1
+    "%t${g.f.n}"
+}
+fn Gen.op(mut g: Gen, s: str) -> str {
+    let r = g.fresh()
+    g.ln("$r = $s")
+    r
+}
+/// Entry-block instruction: may use only parameters and other entry values.
+fn Gen.ent(mut g: Gen, s: str) -> str {
+    let r = g.fresh()
+    g.f.ents.push_str("  $r = $s\n")
+    r
+}
+fn Gen.lab(mut g: Gen, hint: str) -> str {
+    g.f.n += 1
+    "$hint${g.f.n}"
+}
+fn Gen.place(mut g: Gen, l: str) {
+    if !g.f.term { g.f.body.push_str("  br label %$l\n") }
+    g.f.body.push_str("$l:\n")
+    g.f.term = false
+}
+fn Gen.br(mut g: Gen, l: str) {
+    g.ln("br label %$l")
+    g.f.term = true
+}
+fn Gen.cbr(mut g: Gen, c: str, t: str, f: str) {
+    g.ln("br i1 $c, label %$t, label %$f")
+    g.f.term = true
+}
+fn Gen.slot(mut g: Gen, ty: str) -> str { g.ent("alloca $ty, align 8") }
+
+/// The integer behind a literal operand.
+fn lit(v: str) -> Option<i64> {
+    if v.len() == 0 || v.byte(0) == '%' || v.byte(0) == '@' { return .None }
+    let r = try { std.num.parse_i64(v)? } catch { _ => return .None }
+    .Some(r)
+}
+fn is_lit(v: str, n: i64) -> bool { lit(v) is .Some(x) && x == n }
+
+fn Gen.add(mut g: Gen, a: str, b: str) -> str {
+    if is_lit(a, 0) { return b.clone() }
+    if is_lit(b, 0) { return a.clone() }
+    if lit(a) is .Some(x) && lit(b) is .Some(y) { return "${x.wrapping_add(y)}" }
+    g.op("add i64 $a, $b")
+}
+fn Gen.sub(mut g: Gen, a: str, b: str) -> str {
+    if is_lit(b, 0) { return a.clone() }
+    if lit(a) is .Some(x) && lit(b) is .Some(y) { return "${x.wrapping_sub(y)}" }
+    g.op("sub i64 $a, $b")
+}
+fn Gen.mul(mut g: Gen, a: str, b: str) -> str {
+    if is_lit(a, 1) { return b.clone() }
+    if is_lit(b, 1) { return a.clone() }
+    if lit(a) is .Some(x) && lit(b) is .Some(y) { return "${x.wrapping_mul(y)}" }
+    g.op("mul nsw i64 $a, $b")
+}
+/// max(a, 0)
+fn Gen.pos0(mut g: Gen, a: str) -> str {
+    if lit(a) is .Some(x) { return if x < 0 { "0" } else { "$x" } }
+    let c = g.op("icmp sgt i64 $a, 0")
+    g.op("select i1 $c, i64 $a, i64 0")
+}
+fn Gen.gep(mut g: Gen, p: str, off: str) -> str {
+    if is_lit(off, 0) { return p.clone() }
+    g.op("getelementptr inbounds i8, ptr $p, i64 $off")
+}
+/// Declares a C or LLVM function once.
+fn Gen.need(mut g: Gen, sig: str) { let _ = g.decls.insert(sig.clone()) }
+
+fn lt(t: Ty) -> str {
+    match t.b {
+        .Int | .Log => "i${t.k * 8}"
+        .Real => if t.k == 4 { "float" } else { "double" }
+        .Cpx => if t.k == 4 { "{float, float}" } else { "{double, double}" }
+        _ => "ptr"
+    }
+}
+/// The type a value has in a register.
+fn rt(t: Ty) -> str { if t.b == .Log { "i1" } else { lt(t) } }
+fn real_of(t: Ty) -> Ty { Ty { b: .Real, k: t.k } }
+
+fn tbaa(t: Ty) -> str {
+    match t.b {
+        .Int | .Log => if t.k == 8 { ", !tbaa !4" } else { ", !tbaa !6" }
+        .Real | .Cpx => if t.k == 8 { ", !tbaa !8" } else { ", !tbaa !10" }
+        _ => ""
+    }
+}
+const DESC: str = ", !tbaa !2"
+
+fn Gen.load(mut g: Gen, t: Ty, p: str, len: str) -> Val {
+    match t.b {
+        .Chr | .Der => Val { ty: t, v: p.clone(), len: len.clone() }
+        .Log => {
+            let x = g.op("load ${lt(t)}, ptr $p${tbaa(t)}")
+            Val { ty: t, v: g.op("icmp ne ${lt(t)} $x, 0") }
+        }
+        _ => Val { ty: t, v: g.op("load ${lt(t)}, ptr $p${tbaa(t)}") }
+    }
+}
+/// Stores a value already converted to `t`; CHARACTER pads or truncates to `len`.
+fn Gen.store(mut g: Gen, t: Ty, p: str, len: str, v: Val) {
+    match t.b {
+        .Chr => {
+            if lit(len) is .Some(n) && lit(v.len) is .Some(m) && n == m && n <= 16 {
+                g.need("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)")
+                g.ln("call void @llvm.memmove.p0.p0.i64(ptr $p, ptr ${v.v}, i64 $n, i1 false)")
+            } else {
+                g.ln("call void @frt_assign(ptr $p, i64 $len, ptr ${v.v}, i64 ${v.len})")
+            }
+        }
+        .Der => g.copy_der(t, p, v.v)
+        .Log => {
+            let x = g.op("zext i1 ${v.v} to ${lt(t)}")
+            g.ln("store ${lt(t)} $x, ptr $p${tbaa(t)}")
+        }
+        _ => g.ln("store ${lt(t)} ${v.v}, ptr $p${tbaa(t)}")
+    }
+}
+fn Gen.memcpy(mut g: Gen, d: str, s: str, n: str) {
+    g.need("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)")
+    g.ln("call void @llvm.memmove.p0.p0.i64(ptr $d, ptr $s, i64 $n, i1 false)")
+}
+fn Gen.zero(mut g: Gen, d: str, n: str) {
+    g.need("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+    g.ln("call void @llvm.memset.p0.i64(ptr $d, i8 0, i64 $n, i1 false)")
+}
+/// Statement-lifetime storage: a stack slot when small and constant, else the runtime arena.
+fn Gen.temp(mut g: Gen, n: str) -> str {
+    if lit(n) is .Some(x) && x <= 4096 { return g.slot("[${if x < 1 { 1 } else { x }} x i8]") }
+    g.f.used = true
+    g.op("call ptr @frt_tmp($ST, i64 $n)")
+}
+
+fn Gen.die(mut g: Gen, pos: u64, msg: str) {
+    let (p, n) = g.text(msg)
+    g.ln("call void @frt_die($ST, i64 ${pos_line(pos)}, ptr $p, i64 $n)")
+    g.ln("unreachable")
+    g.f.term = true
+}
+/// Stops with a runtime error unless `ok` holds.
+fn Gen.guard(mut g: Gen, ok: str, pos: u64, msg: str) {
+    let l = g.lab("ok")
+    let b = g.lab("bad")
+    g.cbr(ok, l, b)
+    g.place(b)
+    g.die(pos, msg)
+    g.place(l)
+}
+
+/// A pooled string constant: its address and length.
+fn Gen.text(mut g: Gen, s: str) -> (str, u64) {
+    let n = s.len()
+    if g.strs.get_cloned(s) is .Some(p) { return (p, n) }
+    g.nglob += 1
+    let nm = "@s${g.nglob}"
+    g.glob.push_str("$nm = private unnamed_addr constant [$n x i8] c\"")
+    for i in 0..n {
+        let c = s.byte(i)
+        if c < 32 || c > 126 || c == '"' || c == '\\' {
+            g.glob.push_byte('\\')
+            let h = "0123456789ABCDEF"
+            g.glob.push_byte(h.byte((c >> 4).to_u64()))
+            g.glob.push_byte(h.byte((c & 15).to_u64()))
+        } else { g.glob.push_byte(c) }
+    }
+    g.glob.push_str("\"\n")
+    g.strs.insert(s.clone(), nm.clone())
+    (nm, n)
+}
+
+// ---------------------------------------------------------------- scopes
+
+fn Gen.scope(mut g: Gen, up: u32, proc: u32) -> u32 {
+    let strict = up != 0 && g.scopes[up.to_u64()].strict
+    g.scopes.push(Scope { names: Map.new(), up, proc, strict })
+    (g.scopes.len() - 1).to_u32()
+}
+fn Gen.define(mut g: Gen, sc: u32, move s: Sym) -> u32 {
+    s.scope = sc
+    s.slot = g.scopes[sc.to_u64()].order.len().to_u32()
+    let nm = s.name.clone()
+    g.syms.push(move s)
+    let i = (g.syms.len() - 1).to_u32()
+    g.scopes[sc.to_u64()].names.insert(move nm, i)
+    g.scopes[sc.to_u64()].order.push(i)
+    i
+}
+fn Gen.local(g: Gen, sc: u32, s: str) -> u32 { g.scopes[sc.to_u64()].names.get(s) ?? 0 }
+/// Finds a name through enclosing scopes; 0 when unknown.
+fn Gen.find(g: Gen, s: str) -> u32 {
+    let sc = g.sc
+    while sc != 0 {
+        let i = g.local(sc, s)
+        if i != 0 { return i }
+        sc = g.scopes[sc.to_u64()].up
+    }
+    0
+}
+/// Resolves a variable reference, applying implicit typing where the scope allows it.
+fn Gen.var(a: Ast, mut g: Gen, e: u32) -> u32 fails { Bad } {
+    let s = a.s(e)
+    let i = g.find(s)
+    if i != 0 { return i }
+    if g.scopes[g.sc.to_u64()].strict || s == "" { fail bad(a, e, "symbol '$s' has no declared type (IMPLICIT NONE is in effect)") }
+    let c = s.byte(0)
+    let ty = if c >= 'i' && c <= 'n' { INT4 } else { Ty { b: .Real, k: 4 } }
+    let sc = g.sc
+    // Implicit names belong to the procedure, not to an ASSOCIATE or BLOCK scope.
+    while g.scopes[sc.to_u64()].up != 0 && g.scopes[g.scopes[sc.to_u64()].up.to_u64()].proc == g.scopes[sc.to_u64()].proc { sc = g.scopes[sc.to_u64()].up }
+    g.define(sc, Sym { name: s, kind: .Var, ty, pos: a.pos(e) })
+}
+
+// ---------------------------------------------------------------- constant expressions
+
+fn Gen.kind_of(a: Ast, mut g: Gen, e: u32) -> u32 fails { Bad } {
+    let v = g.int_const(a, e)?
+    if v != 1 && v != 2 && v != 4 && v != 8 { fail bad(a, e, "kind $v is not supported") }
+    v.to_u32()
+}
+/// A constant integer expression, or a compile error.
+fn Gen.int_const(mut g: Gen, a: Ast, e: u32) -> i64 fails { Bad } {
+    let .Some(v) = cint(a, mut g, e)? else { fail bad(a, e, "expression must be a constant integer") }
+    v
+}
+/// Splits `12_8` into text and kind (0 when there is no suffix).
+fn split_kind(a: Ast, mut g: Gen, e: u32) -> (str, u32) fails { Bad } {
+    let s = a.s(e)
+    let i = s.find("_") ?? s.len()
+    if i == s.len() { return (s, 0) }
+    let k = s[i + 1..]
+    let n: i64 = 0
+    if k.byte(0) >= '0' && k.byte(0) <= '9' { n = std.num.parse_i64(k) ?? 0 } else {
+        let y = g.find(k)
+        if y == 0 || !g.syms[y.to_u64()].param { fail bad(a, e, "kind parameter '$k' is not a named constant") }
+        let sy = g.syms[y.to_u64()].clone()
+        let save = g.sc
+        g.sc = sy.scope
+        n = g.int_const(a, sy.init)?
+        g.sc = save
+    }
+    if n != 1 && n != 2 && n != 4 && n != 8 { fail bad(a, e, "kind $n is not supported") }
+    (s[..i].clone(), n.to_u32())
+}
+
+fn int_max(k: u32) -> i64 { match k { 1 => 127, 2 => 32767, 4 => 2147483647, _ => 9223372036854775807 } }
+
+fn pow_i(b: i64, n: i64) -> i64 {
+    if n < 0 { return if b == 1 { 1 } else if b == -1 { if n % 2 == 0 { 1 } else { -1 } } else { 0 } }
+    let r: i64 = 1
+    for _ in 0..(if n > 64 { 64 } else { n }) { r = r.wrapping_mul(b) }
+    r
+}
+
+/// Folds a constant integer expression; `.None` when it is not one.
+fn cint(a: Ast, mut g: Gen, e: u32) -> Option<i64> fails { Bad } {
+    if e == 0 { return .None }
+    match a.k(e) {
+        .Int => {
+            let (s, k) = split_kind(a, mut g, e)?
+            let v = std.num.parse_i64(s) catch { _ => fail bad(a, e, "integer constant too big for its kind") }
+            if v > int_max(if k == 0 { 4 } else { k }) {
+                // 2147483648 is accepted only behind a unary minus, which callers fold first.
+                fail bad(a, e, "integer constant too big for its kind")
+            }
+            .Some(v)
+        }
+        .Par => cint(a, mut g, a.kid(e, 0))?
+        .Name => {
+            let i = g.find(a.s(e))
+            if i == 0 { return .None }
+            let s = g.syms[i.to_u64()].clone()
+            if !s.param || s.ty.b != .Int || s.rank != 0 { return .None }
+            let save = g.sc
+            g.sc = s.scope
+            let v = cint(a, mut g, s.init)?
+            g.sc = save
+            v
+        }
+        .Un => {
+            let k = a.kid(e, 0)
+            if a.s(e) == "-" && a.k(k) == .Int {
+                let (s, kd) = split_kind(a, mut g, k)?
+                let m = int_max(if kd == 0 { 4 } else { kd })
+                if (std.num.parse_u64(s) ?? 0) == m.to_u64() + 1 { return .Some(0 - m - 1) }
+            }
+            let .Some(v) = cint(a, mut g, k)? else { return .None }
+            match a.s(e) { "-" => .Some(v.wrapping_neg()), "+" => .Some(v), _ => .None }
+        }
+        .Bin => {
+            let .Some(x) = cint(a, mut g, a.kid(e, 0))? else { return .None }
+            let .Some(y) = cint(a, mut g, a.kid(e, 1))? else { return .None }
+            match a.s(e) {
+                "+" => .Some(x.wrapping_add(y)), "-" => .Some(x.wrapping_sub(y)), "*" => .Some(x.wrapping_mul(y)),
+                "/" => {
+                    if y == 0 { fail bad(a, e, "division by zero in constant expression") }
+                    .Some(if y == -1 { x.wrapping_neg() } else { x / y })
+                }
+                "**" => .Some(pow_i(x, y)),
+                _ => .None
+            }
+        }
+        .Call => {
+            if a.k(a.kid(e, 0)) != .Name { return .None }
+            let f = a.s(a.kid(e, 0))
+            if g.find(f) != 0 { return .None }
+            let x = iarg(a, e, 0, "")
+            match f {
+                "kind" | "huge" | "digits" | "precision" | "range" | "bit_size" | "maxexponent" | "minexponent" => {
+                    if x == 0 { return .None }
+                    let t = ty_of(a, mut g, x)?.ty
+                    let r4 = t.k == 4
+                    match f {
+                        "kind" => .Some(t.k.to_i64())
+                        "huge" => if t.b == .Int { .Some(int_max(t.k)) } else { .None }
+                        "bit_size" => .Some(t.k.to_i64() * 8)
+                        "digits" => .Some(if t.b == .Int { t.k.to_i64() * 8 - 1 } else if r4 { 24 } else { 53 })
+                        "precision" => .Some(if r4 { 6 } else { 15 })
+                        "maxexponent" => .Some(if r4 { 128 } else { 1024 })
+                        "minexponent" => .Some(if r4 { -125 } else { -1021 })
+                        _ => .Some(if t.b == .Int { match t.k { 1 => 2, 2 => 4, 4 => 9, _ => 18 } } else if r4 { 37 } else { 307 })
+                    }
+                }
+                "selected_int_kind" => {
+                    let .Some(r) = cint(a, mut g, x)? else { return .None }
+                    .Some(if r <= 2 { 1 } else if r <= 4 { 2 } else if r <= 9 { 4 } else if r <= 18 { 8 } else { -1 })
+                }
+                "selected_real_kind" => {
+                    let p = cint(a, mut g, iarg(a, e, 0, "p"))? ?? 0
+                    let r = cint(a, mut g, iarg(a, e, 1, "r"))? ?? 0
+                    .Some(if p <= 6 && r <= 37 { 4 } else if p <= 15 && r <= 307 { 8 } else { -1 })
+                }
+                "int" | "abs" | "ichar" | "iachar" | "len" | "len_trim" | "max" | "min" | "mod" | "size" => {
+                    if f == "ichar" || f == "iachar" || f == "len" || f == "len_trim" {
+                        let .Some(s) = cstr(a, mut g, x)? else { return .None }
+                        return .Some(if f == "len" { s.len().to_i64() } else if f == "len_trim" { trim_end(s).len().to_i64() } else if s.len() > 0 { s.byte(0).to_i64() } else { 0 })
+                    }
+                    if f == "size" {
+                        if x == 0 || a.k(x) != .Name || iarg(a, e, 1, "dim") != 0 { return .None }
+                        let i = g.find(a.s(x))
+                        if i == 0 { return .None }
+                        return const_size(a, mut g, i)?
+                    }
+                    let .Some(v) = cint(a, mut g, x)? else { return .None }
+                    let r = v
+                    for j in 1..a.n[e.to_u64()].kids.len() {
+                        let q = a.kid(e, j)
+                        if a.k(q) == .Kw { continue }
+                        let .Some(w) = cint(a, mut g, q)? else { return .None }
+                        if f == "max" && w > r { r = w }
+                        if f == "min" && w < r { r = w }
+                        if f == "mod" && j == 2 && w != 0 { r = v % w }
+                    }
+                    .Some(if f == "abs" && r < 0 { 0 - r } else { r })
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+fn trim_end(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == ' ' { n -= 1 }
+    s[..n]
+}
+/// Element count of a variable whose bounds are all constant.
+fn const_size(a: Ast, mut g: Gen, i: u32) -> Option<i64> fails { Bad } {
+    let s = g.syms[i.to_u64()].clone()
+    if s.rank == 0 || s.alloc || s.ptr { return .None }
+    let save = g.sc
+    g.sc = s.scope
+    let n: i64 = 1
+    for d in a.rest(s.dims, 0) {
+        if a.s(d) != "" {
+            g.sc = save
+            return .None
+        }
+        let lo = if a.kid(d, 0) == 0 { Option<i64>.Some(1) } else { cint(a, mut g, a.kid(d, 0))? }
+        let hi = cint(a, mut g, a.kid(d, 1))?
+        if lo is .Some(x) && hi is .Some(y) { n *= if y < x { 0 } else { y - x + 1 } } else {
+            g.sc = save
+            return .None
+        }
+    }
+    g.sc = save
+    .Some(n)
+}
+
+/// Folds a constant character expression.
+fn cstr(a: Ast, mut g: Gen, e: u32) -> Option<str> fails { Bad } {
+    if e == 0 { return .None }
+    match a.k(e) {
+        .Str => .Some(a.s(e))
+        .Par => cstr(a, mut g, a.kid(e, 0))?
+        .Name => {
+            let i = g.find(a.s(e))
+            if i == 0 { return .None }
+            let s = g.syms[i.to_u64()].clone()
+            if !s.param || s.ty.b != .Chr || s.rank != 0 { return .None }
+            let save = g.sc
+            g.sc = s.scope
+            let v = cstr(a, mut g, s.init)?
+            let n = if s.lenk == .Expr { cint(a, mut g, s.lenx)? } else if s.lenk == .One { Option<i64>.Some(1) } else { Option<i64>.None }
+            g.sc = save
+            let .Some(t) = v else { return .None }
+            if n is .Some(m) {
+                while t.len().to_i64() < m { t.push(" ") }
+                if t.len().to_i64() > m { t = t[..m.to_u64()].clone() }
+            }
+            .Some(t.clone())
+        }
+        .Bin => {
+            if a.s(e) != "//" { return .None }
+            let .Some(x) = cstr(a, mut g, a.kid(e, 0))? else { return .None }
+            let .Some(y) = cstr(a, mut g, a.kid(e, 1))? else { return .None }
+            .Some("$x$y")
+        }
+        .Call => {
+            if a.k(a.kid(e, 0)) != .Name { return .None }
+            let f = a.s(a.kid(e, 0))
+            if (f != "achar" && f != "char" && f != "new_line") || g.find(f) != 0 { return .None }
+            if f == "new_line" { return .Some("\n") }
+            let .Some(v) = cint(a, mut g, iarg(a, e, 0, "i"))? else { return .None }
+            if v < 0 || v > 127 { return .None }
+            let b: Vec<u8> = [v.to_u8()]
+            .Some(std.text.from_utf8_lossy(b))
+        }
+        _ => .None
+    }
+}
+
+/// Argument `i` (0-based) of a call node, or the one passed as `kw=`; 0 when absent.
+fn iarg(a: Ast, e: u32, i: u64, kw: str) -> u32 {
+    let n: u64 = 0
+    for j in 1..a.n[e.to_u64()].kids.len() {
+        let x = a.kid(e, j)
+        if a.k(x) == .Kw {
+            if kw != "" && a.n[x.to_u64()].s == kw { return a.kid(x, 0) }
+        } else {
+            if n == i { return x }
+            n += 1
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------- typing
+
+/// What the head of a `Call` node denotes.
+@derive(Copy, Eq)
+pub enum Head {
+    /// Array element, section or substring.
+    Data
+    Fun(u32)
+    /// Type-bound procedure reference, passing the object first.
+    Bound(u32)
+    Intr
+    Ctor(u32)
+}
+
+fn Gen.field(a: Ast, mut g: Gen, e: u32) -> Option<Field> fails { Bad } {
+    let b = ty_of(a, mut g, a.kid(e, 0))?.ty
+    if b.b != .Der { fail bad(a, e, "'%${a.s(e)}' follows something that is not a derived type") }
+    find_field(g, b.d, a.n[e.to_u64()].s)
+}
+fn find_field(g: Gen, d: u32, name: str) -> Option<Field> {
+    for f in g.types[d.to_u64()].fields { if f.name == name { return .Some(f.clone()) } }
+    .None
+}
+fn find_bound(a: Ast, mut g: Gen, d: u32, name: str) -> Head fails { Bad } {
+    let t = d
+    while t != 0 {
+        for i in 0..g.types[t.to_u64()].binds.len() {
+            let b = g.types[t.to_u64()].binds[i].clone()
+            if b.name == name {
+                let y = g.local(g.types[t.to_u64()].scope, b.target)
+                if y == 0 || g.syms[y.to_u64()].kind != .Proc { fail Bad { pos: b.pos, msg: "'${b.target}' must be a module procedure" } }
+                return if b.nopass { .Fun(g.syms[y.to_u64()].ix) } else { .Bound(g.syms[y.to_u64()].ix) }
+            }
+        }
+        t = g.types[t.to_u64()].parent
+    }
+    .Data
+}
+
+fn head(a: Ast, mut g: Gen, e: u32) -> Head fails { Bad } {
+    let b = a.kid(e, 0)
+    if a.k(b) == .Comp {
+        if Gen.field(a, mut g, b)? is .Some(_) { return .Data }
+        let t = ty_of(a, mut g, a.kid(b, 0))?.ty
+        let h = find_bound(a, mut g, t.d, a.s(b))?
+        if h == .Data { fail bad(a, b, "'${a.s(b)}' is not a member of ${g.ty_name(t)}") }
+        return h
+    }
+    if a.k(b) != .Name { return .Data }
+    let nm = a.s(b)
+    let i = g.find(nm)
+    if i == 0 {
+        if (g.externals.get(nm) ?? 0) != 0 { return .Fun(g.externals.get(nm) ?? 0) }
+        if is_intrinsic(nm) { return .Intr }
+        fail bad(a, b, "'$nm' is not a declared array, function or intrinsic")
+    }
+    let s = g.syms[i.to_u64()].clone()
+    match s.kind {
+        .Proc => .Fun(s.ix)
+        .Type => .Ctor(s.ix)
+        .Generic => .Fun(pick(a, mut g, e, s.ix, nm)?)
+        .Var => {
+            if s.external && s.dummy { return .Fun(s.ix) }
+            if s.result && g.procs[g.scopes[s.scope.to_u64()].proc.to_u64()].name == nm && (s.rank == 0 || a.n[e.to_u64()].kids.len() - 1 != s.rank.to_u64()) {
+                return .Fun(g.scopes[s.scope.to_u64()].proc)
+            }
+            if s.rank > 0 || (s.ty.b == .Chr && !s.external) { return .Data }
+            if (g.externals.get(nm) ?? 0) != 0 { return .Fun(g.externals.get(nm) ?? 0) }
+            if is_intrinsic(nm) && !s.dummy { return .Intr }
+            fail bad(a, b, "'$nm' is not an array or a function")
+        }
+    }
+}
+
+/// Generic resolution by type, kind and rank.
+fn pick(a: Ast, mut g: Gen, e: u32, gi: u32, name: str) -> u32 fails { Bad } {
+    let cands = g.generics[gi.to_u64()].clone()
+    for si in cands {
+        let y = g.syms[si.to_u64()].clone()
+        if y.kind != .Proc { continue }
+        let p = g.procs[y.ix.to_u64()].clone()
+        let used: u64 = 0
+        let ok = true
+        for j in 0..p.args.len() {
+            let f = g.syms[p.args[j].to_u64()].clone()
+            let x = iarg(a, e, j, f.name)
+            if x == 0 {
+                if !f.opt { ok = false }
+                continue
+            }
+            used += 1
+            let t = ty_of(a, mut g, x)?
+            if t.ty.b == .Proc || f.external {
+                if t.ty.b != .Proc || !f.external { ok = false }
+                continue
+            }
+            if t.ty != f.ty || (t.r != f.rank && !(p.elemental && f.rank == 0)) { ok = false }
+        }
+        if ok && used == a.n[e.to_u64()].kids.len() - 1 { return y.ix }
+    }
+    fail bad(a, e, "no specific procedure of generic '$name' matches these arguments")
+}
+
+fn promote(x: Ty, y: Ty) -> Ty {
+    let k = if x.k > y.k { x.k } else { y.k }
+    if x.b == y.b { return Ty { b: x.b, k } }
+    let a = if x.b == .Int { y } else { x }
+    let b = if x.b == .Int { x } else { y }
+    if b.b == .Int { return Ty { b: a.b, k: a.k } }
+    Ty { b: .Cpx, k }
+}
+fn is_num(t: Ty) -> bool { t.b == .Int || t.b == .Real || t.b == .Cpx }
+
+/// Result type of a procedure reference; `.None` for subroutines.
+fn Gen.ret(g: Gen, p: u32) -> TR {
+    let r = g.procs[p.to_u64()].res
+    if r == 0 { return TR { ty: Ty { b: .None }, r: 0 } }
+    TR { ty: g.syms[r.to_u64()].ty, r: g.syms[r.to_u64()].rank }
+}
+
+/// Memoized type and rank of an expression. Emits no code.
+fn ty_of(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
+    if g.tys[e.to_u64()] is .Some(t) { return t }
+    let t = type_expr(a, mut g, e)?
+    g.tys[e.to_u64()] = .Some(t)
+    t
+}
+fn tr(b: B, k: u32) -> TR { TR { ty: Ty { b, k }, r: 0 } }
+
+fn type_expr(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
+    match a.k(e) {
+        .Int => {
+            let (s, k) = split_kind(a, mut g, e)?
+            let kd: u32 = if k == 0 { 4 } else { k }
+            let v = std.num.parse_u64(s) catch { _ => fail bad(a, e, "integer constant too big for its kind") }
+            if v > int_max(kd).to_u64() + 1 { fail bad(a, e, "integer constant too big for its kind") }
+            tr(.Int, kd)
+        }
+        .Real => {
+            let (s, k) = split_kind(a, mut g, e)?
+            if k == 1 || k == 2 { fail bad(a, e, "kind $k is not a REAL kind") }
+            tr(.Real, if k != 0 { k } else if s.contains("d") { 8 } else { 4 })
+        }
+        .Str => TR { ty: CHR, r: 0 }
+        .Log => TR { ty: LOG4, r: 0 }
+        .Cplx => {
+            let x = ty_of(a, mut g, a.kid(e, 0))?.ty
+            let y = ty_of(a, mut g, a.kid(e, 1))?.ty
+            tr(.Cpx, if (x.b == .Real && x.k == 8) || (y.b == .Real && y.k == 8) { 8 } else { 4 })
+        }
+        .Name => {
+            if g.find(a.s(e)) == 0 && (g.externals.get(a.s(e)) ?? 0) != 0 { return tr(.Proc, 0) }
+            let i = Gen.var(a, mut g, e)?
+            let s = g.syms[i.to_u64()].clone()
+            if s.external && s.kind == .Var { return tr(.Proc, 0) }
+            match s.kind {
+                .Var => TR { ty: s.ty, r: s.rank }
+                .Proc | .Generic => tr(.Proc, 0)
+                .Type => fail bad(a, e, "derived type name '${s.name}' used as a value")
+            }
+        }
+        .Par => {
+            let t = ty_of(a, mut g, a.kid(e, 0))?
+            t
+        }
+        .Un => {
+            let t = ty_of(a, mut g, a.kid(e, 0))?
+            let op = a.s(e)
+            if (op == ".not.") != (t.ty.b == .Log) || (op != ".not." && !is_num(t.ty)) {
+                fail bad(a, e, "operand of unary operator '$op' is ${g.ty_name(t.ty)}")
+            }
+            t
+        }
+        .Bin => {
+            let x = ty_of(a, mut g, a.kid(e, 0))?
+            let y = ty_of(a, mut g, a.kid(e, 1))?
+            let op = a.s(e)
+            if x.r != 0 && y.r != 0 && x.r != y.r { fail bad(a, e, "incompatible ranks ${x.r} and ${y.r} in operator '$op'") }
+            let r = if x.r > y.r { x.r } else { y.r }
+            let both = "operands of operator '$op' are ${g.ty_name(x.ty)} and ${g.ty_name(y.ty)}"
+            match op {
+                "+" | "-" | "*" | "/" | "**" => {
+                    if !is_num(x.ty) || !is_num(y.ty) { fail bad(a, e, both) }
+                    TR { ty: promote(x.ty, y.ty), r }
+                }
+                "//" => {
+                    if x.ty.b != .Chr || y.ty.b != .Chr { fail bad(a, e, both) }
+                    TR { ty: CHR, r }
+                }
+                ".and." | ".or." | ".eqv." | ".neqv." => {
+                    if x.ty.b != .Log || y.ty.b != .Log { fail bad(a, e, both) }
+                    TR { ty: x.ty, r }
+                }
+                _ => {
+                    let ok = (is_num(x.ty) && is_num(y.ty) && (op == "==" || op == "/=" || promote(x.ty, y.ty).b != .Cpx)) || (x.ty.b == .Chr && y.ty.b == .Chr)
+                    if !ok { fail bad(a, e, both) }
+                    TR { ty: LOG4, r }
+                }
+            }
+        }
+        .Arr => {
+            if a.kid(e, 0) != 0 { return TR { ty: spec_type(a, mut g, a.kid(e, 0))?, r: 1 } }
+            let x = a.kid(e, 1)
+            let first = item_type(a, mut g, x)?
+            for y in a.rest(e, 2) {
+                let t = item_type(a, mut g, y)?
+                if t != first && !(is_num(t) && is_num(first)) { fail bad(a, y, "array constructor mixes ${g.ty_name(first)} and ${g.ty_name(t)}") }
+            }
+            TR { ty: first, r: 1 }
+        }
+        .Comp => {
+            let .Some(f) = Gen.field(a, mut g, e)? else {
+                let t = ty_of(a, mut g, a.kid(e, 0))?.ty
+                if find_bound(a, mut g, t.d, a.s(e))? != .Data { return tr(.Proc, 0) }
+                fail bad(a, e, "'${a.s(e)}' is not a member of ${g.ty_name(t)}")
+            }
+            let b = ty_of(a, mut g, a.kid(e, 0))?
+            if b.r > 0 && f.rank > 0 { fail bad(a, e, "component of an array reference must not be an array itself") }
+            TR { ty: f.ty, r: b.r + f.rank }
+        }
+        .Call => {
+            let h = head(a, mut g, e)?
+            match h {
+                .Data => data_type(a, mut g, e)?
+                .Fun(p) | .Bound(p) => {
+                    let r = g.ret(p)
+                    if r.ty.b == .None { fail bad(a, e, "subroutine '${g.procs[p.to_u64()].name}' used as a function") }
+                    if g.procs[p.to_u64()].elemental {
+                        for x in a.rest(e, 1) {
+                            let y = if a.k(x) == .Kw { a.kid(x, 0) } else { x }
+                            let q = ty_of(a, mut g, y)?.r
+                            if q > r.r { r = TR { ty: r.ty, r: q } }
+                        }
+                    }
+                    r
+                }
+                .Intr => intr_type(a, mut g, e)?
+                .Ctor(d) => TR { ty: Ty { b: .Der, k: 0, d }, r: 0 }
+            }
+        }
+        .Kw => ty_of(a, mut g, a.kid(e, 0))?
+        .Range => fail bad(a, e, "unexpected array section")
+        .ImpDo => fail bad(a, e, "implied DO is not allowed here")
+        .Star => fail bad(a, e, "unexpected '*'")
+        _ => fail bad(a, e, "expected an expression")
+    }
+}
+fn item_type(a: Ast, mut g: Gen, x: u32) -> Ty fails { Bad } {
+    if a.k(x) != .ImpDo { return ty_of(a, mut g, x)?.ty }
+    item_type(a, mut g, a.kid(x, 4))?
+}
+
+/// Type of an element, section or substring reference.
+fn data_type(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
+    let b = a.kid(e, 0)
+    let t = ty_of(a, mut g, b)?
+    let args = a.rest(e, 1)
+    let whole = t.r > 0 && !(a.k(b) == .Call && t.ty.b == .Chr)
+    if !whole {
+        if t.ty.b != .Chr || args.len() != 1 || a.k(args[0]) != .Range { fail bad(a, e, "invalid subscript or substring") }
+        for x in a.rest(args[0], 0) {
+            if x != 0 && ty_of(a, mut g, x)?.ty.b != .Int { fail bad(a, x, "substring index must be INTEGER") }
+        }
+        if a.kid(args[0], 2) != 0 { fail bad(a, e, "substring reference cannot have a stride") }
+        return t
+    }
+    if args.len().to_u32() != t.r { fail bad(a, e, "rank mismatch in array reference: ${args.len()} subscripts for rank ${t.r}") }
+    if a.k(b) == .Comp && (Gen.field(a, mut g, b)? is .Some(f)) && f.rank == 0 { fail bad(a, e, "subscript on a scalar component") }
+    let r: u32 = 0
+    for x in args {
+        if a.k(x) == .Range {
+            r += 1
+            for y in a.rest(x, 0) {
+                if y != 0 && ty_of(a, mut g, y)?.ty.b != .Int { fail bad(a, y, "array index must be INTEGER, not ${g.ty_name(ty_of(a, mut g, y)?.ty)}") }
+            }
+        } else if a.k(x) == .Kw {
+            fail bad(a, x, "keyword in array reference")
+        } else {
+            let q = ty_of(a, mut g, x)?
+            if q.ty.b != .Int { fail bad(a, x, "array index must be INTEGER, not ${g.ty_name(q.ty)}") }
+            if q.r > 1 { fail bad(a, x, "vector subscript must have rank 1") }
+            r += q.r
+        }
+    }
+    TR { ty: t.ty, r }
+}
