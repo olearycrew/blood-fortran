@@ -970,7 +970,7 @@ fn ev(a: Ast, mut g: Gen, e0: u32, ix: Vec<str>) -> Val fails { Bad } {
             let (p, n) = g.text(a.s(e))
             Val { ty: CHR, v: p, len: "$n" }
         }
-        .Log => Val { ty: LOG4, v: if a.s(e) == ".true." { "true" } else { "false" } }
+        .Log => Val { ty: ty_of(a, mut g, e)?.ty, v: if a.s(e).starts_with(".true.") { "true" } else { "false" } }
         .Cplx => {
             let k = real_of(t.ty)
             let x = ev(a, mut g, a.kid(e, 0), [])?

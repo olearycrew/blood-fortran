@@ -62,6 +62,8 @@ pub struct Sym {
     inout: bool = false
     hidden: bool = false
     external: bool = false
+    /// For Generic: the symbol of a derived type with the same name.
+    twin: u32 = 0
     /// Procedure or type index; for Generic an index into `Gen.generics`.
     ix: u32 = 0
     slot: u32 = 0
@@ -435,6 +437,11 @@ fn Gen.find(g: Gen, s: str) -> u32 {
     }
     0
 }
+/// The symbol of the derived type called `s`, or 0.
+fn Gen.find_type(g: Gen, s: str) -> u32 {
+    let i = g.find(s)
+    match g.syms[i.to_u64()].kind { .Type => i, .Generic => g.syms[i.to_u64()].twin, _ => 0 }
+}
 /// Resolves a variable reference, applying implicit typing where the scope allows it.
 fn Gen.var(a: Ast, mut g: Gen, e: u32) -> u32 fails { Bad } {
     let s = a.s(e)
@@ -541,8 +548,25 @@ fn cint(a: Ast, mut g: Gen, e: u32) -> Option<i64> fails { Bad } {
         .Call => {
             if a.k(a.kid(e, 0)) != .Name { return .None }
             let f = a.s(a.kid(e, 0))
-            if g.find(f) != 0 { return .None }
             let x = iarg(a, e, 0, "")
+            let i = g.find(f)
+            if i != 0 {
+                // An element of a named constant written as a plain list.
+                let s = g.syms[i.to_u64()].clone()
+                if !s.param || s.ty.b != .Int || s.rank != 1 || a.k(s.init) != .Arr { return .None }
+                let .Some(n) = cint(a, mut g, x)? else { return .None }
+                let save = g.sc
+                g.sc = s.scope
+                let lo = a.kid(a.kid(s.dims, 0), 0)
+                let j = n - (if lo == 0 { 1 } else { cint(a, mut g, lo)? ?? 1 })
+                let v: Option<i64> = .None
+                let items = a.rest(s.init, 1)
+                let plain = j >= 0 && j < items.len().to_i64()
+                for q in items { if ty_of(a, mut g, q)?.r != 0 || a.k(q) == .Do { plain = false } }
+                if plain { v = cint(a, mut g, items[j.to_u64()])? }
+                g.sc = save
+                return v
+            }
             match f {
                 "kind" | "huge" | "digits" | "precision" | "range" | "bit_size" | "maxexponent" | "minexponent" => {
                     if x == 0 { return .None }
@@ -799,7 +823,16 @@ fn head(a: Ast, mut g: Gen, e: u32) -> Head fails { Bad } {
     match s.kind {
         .Proc => .Fun(s.ix)
         .Type => .Ctor(s.ix)
-        .Generic => .Fun(pick(a, mut g, e, s.ix, nm)?)
+        .Generic => {
+            for si in g.generics[s.ix.to_u64()].clone() {
+                let y = g.syms[si.to_u64()].clone()
+                if y.kind == .Proc && accepts(a, mut g, e, y.ix, 0)? { return .Fun(y.ix) }
+            }
+            // The program may have extended a structure constructor or an intrinsic.
+            if s.twin != 0 { return .Ctor(g.syms[s.twin.to_u64()].ix) }
+            if is_intrinsic(nm) || is_intr_sub(nm) { return .Intr }
+            fail bad(a, e, "no specific procedure of generic '$nm' matches these arguments")
+        }
         .Var => {
             if s.external && s.dummy { return .Fun(s.ix) }
             if s.result && g.procs[g.scopes[s.scope.to_u64()].proc.to_u64()].name == nm && (s.rank == 0 || a.n[e.to_u64()].kids.len() - 1 != s.rank.to_u64()) {
@@ -845,16 +878,6 @@ fn accepts(a: Ast, mut g: Gen, e: u32, ix: u32, self_: u32) -> bool fails { Bad 
     used == a.n[e.to_u64()].kids.len() - 1
 }
 
-/// Generic resolution by type, kind and rank.
-fn pick(a: Ast, mut g: Gen, e: u32, gi: u32, name: str) -> u32 fails { Bad } {
-    let cands = g.generics[gi.to_u64()].clone()
-    for si in cands {
-        let y = g.syms[si.to_u64()].clone()
-        if y.kind != .Proc { continue }
-        if accepts(a, mut g, e, y.ix, 0)? { return y.ix }
-    }
-    fail bad(a, e, "no specific procedure of generic '$name' matches these arguments")
-}
 
 fn promote(x: Ty, y: Ty) -> Ty {
     let k = if x.k > y.k { x.k } else { y.k }
@@ -909,7 +932,11 @@ fn type_expr(a: Ast, mut g: Gen, e: u32) -> TR fails { Bad } {
             tr(.Real, if k != 0 { k } else if s.contains("d") { 8 } else { 4 })
         }
         .Str => TR { ty: CHR, r: 0 }
-        .Log => TR { ty: LOG4, r: 0 }
+        .Log => {
+            let k = split_kind(a, mut g, e)?.1
+            if k > 8 || k == 3 || k > 4 && k < 8 { fail bad(a, e, "kind $k is not supported") }
+            tr(.Log, if k == 0 { 4 } else { k })
+        }
         .Cplx => {
             let x = ty_of(a, mut g, a.kid(e, 0))?.ty
             let y = ty_of(a, mut g, a.kid(e, 1))?.ty

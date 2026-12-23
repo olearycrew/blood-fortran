@@ -277,7 +277,12 @@ fn P.primary(mut p: P) -> u32 fails { Bad } {
             return p.postfix(e)?
         }
         .Op => {
-            if s == ".true." || s == ".false." { p.adv(); return p.mk(.Log, s, [], pos) }
+            if s == ".true." || s == ".false." {
+                p.adv()
+                let k = if p.t() == .Name && p.tok().starts_with("_") { p.tok() } else { "" }
+                if k != "" { p.adv() }
+                return p.mk(.Log, "$s$k", [], pos)
+            }
             if s == "(" {
                 p.adv()
                 let e = p.expr()?

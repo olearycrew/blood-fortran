@@ -26,6 +26,9 @@ fn intrinsic(s0: str) -> (u64, u64, u8) {
     (0, 0, 0)
 }
 fn is_intrinsic(s: str) -> bool { intrinsic(s).2 != 0 }
+fn is_intr_sub(s: str) -> bool {
+    match s { "random_number" | "random_seed" | "cpu_time" | "system_clock" | "get_command_argument" | "move_alloc" | "mvbits" | "date_and_time" => true, _ => false }
+}
 fn is_elemental(s: str) -> bool { intrinsic(s).2 == 'r' || intrinsic(s).2 == 'e' }
 
 fn kind_arg(a: Ast, mut g: Gen, e: u32, i: u64, dflt: u32) -> u32 fails { Bad } {

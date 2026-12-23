@@ -6,8 +6,8 @@ fn spec_type(a: Ast, mut g: Gen, e: u32) -> Ty fails { Bad } {
     let k = a.kid(e, 0)
     match s {
         "type" | "class" => {
-            let i = g.find(a.s(k))
-            if i == 0 || g.syms[i.to_u64()].kind != .Type { fail bad(a, e, "derived type '${a.s(k)}' has not been declared") }
+            let i = g.find_type(a.s(k))
+            if i == 0 { fail bad(a, e, "derived type '${a.s(k)}' has not been declared") }
             Ty { b: .Der, k: 0, d: g.syms[i.to_u64()].ix }
         }
         "character" => {
@@ -134,6 +134,7 @@ fn declare(a: Ast, mut g: Gen, d: u32) fails { Bad } {
                 if a.s(at) == "intrinsic" { return }
                 set_attr(a, mut base, at)?
             }
+            if base.ptr && base.external { fail bad(a, sp, "procedure pointers are not supported") }
             for x in a.rest(d, 2) {
                 let s = base.clone()
                 s.name = a.s(x)
@@ -188,15 +189,25 @@ fn use_module(a: Ast, mut g: Gen, d: u32) fails { Bad } {
     for x in a.rest(l, 0) {
         let i = g.local(m, a.s(a.kid(x, 0)))
         if i == 0 || g.syms[i.to_u64()].hidden { fail bad(a, x, "symbol '${a.s(a.kid(x, 0))}' not found in module '${a.s(d)}'") }
-        g.scopes[here].names.insert(a.s(x), i)
+        bring(mut g, a.s(x), i, a.pos(d))
         let _ = renamed.insert(a.s(a.kid(x, 0)))
     }
     if a.s(l) == "only" { return }
     let names = g.scopes[m.to_u64()].names.keys()
     for n in names {
         let i = g.local(m, n)
-        if !g.syms[i.to_u64()].hidden && !renamed.contains(n) { g.scopes[here].names.insert(n.clone(), i) }
+        if !g.syms[i.to_u64()].hidden && !renamed.contains(n) { bring(mut g, n, i, a.pos(d)) }
     }
+}
+/// Makes module symbol `i` visible here as `nm`; generics of the same name are combined.
+fn bring(mut g: Gen, nm: str, i: u32, pos: u64) {
+    let old = g.find(nm)
+    let s = g.syms[i.to_u64()].clone()
+    if s.kind == .Generic && old != i && g.syms[old.to_u64()].kind == .Generic {
+        add_generic(mut g, nm, g.generics[s.ix.to_u64()].clone(), pos)
+        let j = g.local(g.sc, nm).to_u64()
+        if s.twin != 0 { g.syms[j].twin = s.twin }
+    } else { g.scopes[g.sc.to_u64()].names.insert(nm.clone(), i) }
 }
 
 fn interface(a: Ast, mut g: Gen, d: u32) fails { Bad } {
@@ -223,14 +234,18 @@ fn interface(a: Ast, mut g: Gen, d: u32) fails { Bad } {
 }
 fn add_generic(mut g: Gen, nm: str, list: Vec<u32>, pos: u64) {
     let old = g.find(nm)
-    if old != 0 && g.syms[old.to_u64()].kind == .Generic {
-        for i in list { g.generics[g.syms[old.to_u64()].ix.to_u64()].push(i) }
-        return
+    let s = g.syms[old.to_u64()].clone()
+    let all = list.clone()
+    if s.kind == .Generic {
+        // Extends a copy, so that the scope it came from does not change.
+        all = g.generics[s.ix.to_u64()].clone()
+        for i in list { if !all.contains(i) { all.push(i) } }
+        if s.scope == g.sc { g.generics[s.ix.to_u64()] = all; return }
     }
-    g.generics.push(list.clone())
+    g.generics.push(all)
     let ix = (g.generics.len() - 1).to_u32()
     // A generic may share its name with a derived type or a specific; the generic is found first.
-    let _ = g.define(g.sc, Sym { name: nm.clone(), kind: .Generic, ix, pos })
+    let _ = g.define(g.sc, Sym { name: nm.clone(), kind: .Generic, ix, pos, twin: g.find_type(nm) })
 }
 
 fn const_bound(a: Ast, mut g: Gen, e: u32) -> i64 fails { Bad } { if e == 0 { 1 } else { g.int_const(a, e)? } }
@@ -243,14 +258,15 @@ fn align_up(n: u64, al: u64) -> u64 { (n + al - 1) / al * al }
 fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
     let nm = a.s(d)
     let me = g.local(g.sc, nm)
+    if g.syms[me.to_u64()].kind == .Generic { me = g.syms[me.to_u64()].twin }
     if me == 0 || g.syms[me.to_u64()].pos != a.pos(d) || g.types[g.syms[me.to_u64()].ix.to_u64()].done { fail bad(a, d, "symbol '$nm' is already declared") }
     let ix = g.syms[me.to_u64()].ix.to_u64()
     let dt = DT { name: nm.clone(), scope: g.sc, done: true }
     let hide = false
     for at in a.rest(a.kid(d, 0), 0) {
         if a.s(at) == "extends" {
-            let i = g.find(a.s(a.kid(at, 0)))
-            if i == 0 || g.syms[i.to_u64()].kind != .Type { fail bad(a, at, "parent type '${a.s(a.kid(at, 0))}' has not been declared") }
+            let i = g.find_type(a.s(a.kid(at, 0)))
+            if i == 0 { fail bad(a, at, "parent type '${a.s(a.kid(at, 0))}' has not been declared") }
             let p = g.syms[i.to_u64()].ix
             let par = g.types[p.to_u64()].clone()
             if !par.done { fail bad(a, at, "parent type '${par.name}' must be defined first") }
@@ -336,16 +352,18 @@ fn type_def(a: Ast, mut g: Gen, d: u32) fails { Bad } {
             }
             up = g.types[up.to_u64()].parent
         }
+    }
+    for q in dt.binds {
         if !q.name.contains("(") { continue }
         // A generic operator works like an interface block naming the bound procedures.
         let list: Vec<u32> = []
         for w in q.targets {
             let y: u32 = 0
             for z in dt.binds { if z.name == w { y = g.local(g.sc, z.target) } }
-            if y == 0 || g.syms[y.to_u64()].kind != .Proc { fail bad(a, b, "'$w' is not a binding of this type") }
+            if y == 0 || g.syms[y.to_u64()].kind != .Proc { fail Bad { pos: q.pos, msg: "'$w' is not a binding of this type" } }
             list.push(y)
         }
-        add_generic(mut g, q.name, list, a.pos(b))
+        add_generic(mut g, q.name, list, q.pos)
     }
     g.types[ix] = move dt
 }
@@ -372,7 +390,8 @@ fn declare_proc(a: Ast, mut g: Gen, p: u32, up: u32) fails { Bad } {
     let sc = g.scope(up, p)
     g.procs[p.to_u64()].scope = sc
     g.sc = sc
-    let subs = contained(a, mut g, node, p, "${g.procs[p.to_u64()].name}.")?
+    let link = g.procs[p.to_u64()].link.clone()
+    let subs = contained(a, mut g, node, p, "${link.replace("@", "")}.")?
     name_types(a, mut g, node)
     let args = a.rest(a.kid(node, 0), 0)
     for x in args { if g.local(sc, a.s(x)) == 0 { let _ = g.define(sc, Sym { name: a.s(x), kind: .Var }) } }
@@ -463,7 +482,7 @@ fn declare_units(a: Ast, mut g: Gen, units: Vec<u32>) -> Vec<u32> fails { Bad } 
             if main != 0 { fail bad(a, u, "more than one main program") }
             main = u
         } else if g.externals.contains(a.s(u)) { fail bad(a, u, "procedure '${a.s(u)}' is already defined") }
-        let p = new_proc(a, mut g, u, 0, if a.k(u) == .Program { "main." } else { "ext." })
+        let p = new_proc(a, mut g, u, 0, if a.k(u) == .Program { "main-" } else { "ext-" }) // no module is called that
         g.procs[p.to_u64()].body = true
         if a.k(u) != .Program { g.externals.insert(a.s(u), p) }
         tops.push(p)

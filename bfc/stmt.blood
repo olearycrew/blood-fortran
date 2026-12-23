@@ -864,8 +864,8 @@ fn select_type(a: Ast, mut g: Gen, s: u32) fails { Bad } {
     let dflt: u32 = 0
     for c in a.rest(s, 1) {
         if a.s(c) == "default" { dflt = c; continue }
-        let y = g.find(a.s(a.kid(c, 1)))
-        if y == 0 || g.syms[y.to_u64()].kind != .Type { fail bad(a, a.kid(c, 1), "derived type '${a.s(a.kid(c, 1))}' has not been declared") }
+        let y = g.find_type(a.s(a.kid(c, 1)))
+        if y == 0 { fail bad(a, a.kid(c, 1), "derived type '${a.s(a.kid(c, 1))}' has not been declared") }
         let t = g.syms[y.to_u64()].ix
         if !descends(g, t, decl) { fail bad(a, a.kid(c, 1), "type '${a.s(a.kid(c, 1))}' does not extend the selector's type") }
         for o in order { if o.1 == t && a.s(o.0) == a.s(c) { fail bad(a, c, "this type is already covered") } }
@@ -983,9 +983,9 @@ fn allocate(a: Ast, mut g: Gen, s: u32) fails { Bad } {
             // `allocate(t :: x)` also parses that way.
             let q = a.kid(x, 0)
             let w = a.s(if a.k(q) == .Call { a.kid(q, 0) } else { q })
-            let i = g.find(w)
+            let i = g.find_type(w)
             let ty = ty_of(a, mut g, if a.k(a.kid(x, 2)) == .Call { a.kid(a.kid(x, 2), 0) } else { a.kid(x, 2) })?.ty
-            if i != 0 && g.syms[i.to_u64()].kind == .Type {
+            if i != 0 {
                 made = g.syms[i.to_u64()].ix
                 if ty.b != .Der || !descends(g, made, ty.d) || g.types[made.to_u64()].abstract_ { fail bad(a, q, "type '$w' cannot be allocated for this object") }
             } else {
@@ -1162,6 +1162,7 @@ fn call_stmt(a: Ast, mut g: Gen, e: u32) fails { Bad } {
     let h = head(a, mut g, e)?
     match h {
         .Fun(q) | .Bound(q) => p = q
+        .Intr => return intr_call(a, mut g, e, a.s(b))?
         _ => fail bad(a, e, "'${a.s(b)}' is not a subroutine")
     }
     if g.ret(p).ty.b != .None { fail bad(a, e, "'${a.s(b)}' is a function, not a subroutine") }
