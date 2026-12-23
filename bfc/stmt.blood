@@ -1556,8 +1556,9 @@ fn transfer(a: Ast, mut g: Gen, s: u32, reading: bool, ctl: u32, fmt0: u32, opts
         g.cbr(g.op("icmp ne i32 $r, 0"), y, n)
         g.place(y)
         let d = des(a, mut g, msg)?
-        let (p, l) = g.text("I/O error")
-        g.store(CHR, d.addr, d.len, Val { ty: CHR, v: p, len: "$l" })
+        let p = g.op("load ptr, ptr getelementptr (i64, ptr @st, i64 272)")
+        let l = g.op("load i64, ptr getelementptr (i64, ptr @st, i64 273)")
+        g.store(CHR, d.addr, d.len, Val { ty: CHR, v: p, len: l })
         g.place(n)
     }
     for l in labels {

@@ -77,6 +77,8 @@ const UNITS: u64 = 70 // units 0-99
 const ACTIVE: u64 = 170 // a transfer is in progress
 const OUTER: u64 = 171 // saved state of the transfers this one interrupts
 const NAMES: u64 = 172 // C strings naming the files of units 0-99
+const MSG: u64 = 272 // text of the last error, for IOMSG=; the compiler reads both words
+const MSGLEN: u64 = 273
 const NONE: u64 = 0xffffffffffffffff
 
 priv fn peek(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
@@ -352,6 +354,9 @@ priv fn fail_io(mut st: [u64], code: i64, msg: str) needs { C, std.Unsafe } {
     if st[STAT] != 0 { return }
     st[STAT] = code.to_u64()
     if st[WANT_STAT] == 0 { die(st, msg) }
+    st[MSG] = C.realloc(st[MSG], msg.len() + 1)
+    st[MSGLEN] = msg.len()
+    for i in 0..msg.len() { poke(st[MSG] + i, msg.byte(i)) }
 }
 
 priv fn reserve(mut st: [u64], n: u64) needs { C } {
