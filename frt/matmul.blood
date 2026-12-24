@@ -1,0 +1,131 @@
+/// MATMUL of two real matrices: packed panels and a register-sized tile, as in BLIS.
+/// Every element is still summed over k in order with separate multiplies and adds, so blocking
+/// does not change a single bit of the result.
+namespace frt
+
+const KC: u64 = 256 // inner extent of a panel: a strip of A and four columns of B fit in L1
+const MC: u64 = 96 // rows of a packed panel, which fits in L2
+const ROW: u64 = 64 // bytes of one column of a tile: two vectors; a tile has four columns
+
+/// Copies `n` elements of `el` bytes, `step` bytes apart in the source.
+@inline(always) @overflow(wrap)
+priv fn copy(d: u64, s: u64, step: u64, n: u64, el: u64) needs { std.Unsafe } {
+    if step == el && n * el == ROW {
+        std.ffi.MutPtr.from_raw<[u32; 16]>(d).write(std.ffi.Ptr.from_raw<[u32; 16]>(s).read())
+    } else if el == 8 {
+        for i in 0..n { store(d + i * 8, load(s + i * step)) }
+    } else {
+        for i in 0..n { std.ffi.MutPtr.from_raw<u32>(d + i * 4).write(std.ffi.Ptr.from_raw<u32>(s + i * step).read()) }
+    }
+}
+
+// tile += strip * cols over `n` steps of the inner extent, both packed; one body per real kind.
+@inline(never) @overflow(wrap)
+priv fn tile8(t: u64, strip: u64, cols: u64, n: u64) needs { std.Unsafe } {
+    let o = std.ffi.Ptr.from_raw<[simd<f64, 4>; 8]>(t).read()
+    let c0 = o[0]
+    let d0 = o[1]
+    let c1 = o[2]
+    let d1 = o[3]
+    let c2 = o[4]
+    let d2 = o[5]
+    let c3 = o[6]
+    let d3 = o[7]
+    for k in 0..n {
+        let a = std.ffi.Ptr.from_raw<[simd<f64, 4>; 2]>(strip + k * ROW).read()
+        let b = std.ffi.Ptr.from_raw<[f64; 4]>(cols + k * 32).read()
+        let x = std.simd.f64x4.splat(b[0])
+        c0 = c0 + a[0] * x
+        d0 = d0 + a[1] * x
+        x = std.simd.f64x4.splat(b[1])
+        c1 = c1 + a[0] * x
+        d1 = d1 + a[1] * x
+        x = std.simd.f64x4.splat(b[2])
+        c2 = c2 + a[0] * x
+        d2 = d2 + a[1] * x
+        x = std.simd.f64x4.splat(b[3])
+        c3 = c3 + a[0] * x
+        d3 = d3 + a[1] * x
+    }
+    std.ffi.MutPtr.from_raw<[simd<f64, 4>; 8]>(t).write([c0, d0, c1, d1, c2, d2, c3, d3])
+}
+@inline(never) @overflow(wrap)
+priv fn tile4(t: u64, strip: u64, cols: u64, n: u64) needs { std.Unsafe } {
+    let o = std.ffi.Ptr.from_raw<[simd<f32, 8>; 8]>(t).read()
+    let c0 = o[0]
+    let d0 = o[1]
+    let c1 = o[2]
+    let d1 = o[3]
+    let c2 = o[4]
+    let d2 = o[5]
+    let c3 = o[6]
+    let d3 = o[7]
+    for k in 0..n {
+        let a = std.ffi.Ptr.from_raw<[simd<f32, 8>; 2]>(strip + k * ROW).read()
+        let b = std.ffi.Ptr.from_raw<[f32; 4]>(cols + k * 16).read()
+        let x = std.simd.f32x8.splat(b[0])
+        c0 = c0 + a[0] * x
+        d0 = d0 + a[1] * x
+        x = std.simd.f32x8.splat(b[1])
+        c1 = c1 + a[0] * x
+        d1 = d1 + a[1] * x
+        x = std.simd.f32x8.splat(b[2])
+        c2 = c2 + a[0] * x
+        d2 = d2 + a[1] * x
+        x = std.simd.f32x8.splat(b[3])
+        c3 = c3 + a[0] * x
+        d3 = d3 + a[1] * x
+    }
+    std.ffi.MutPtr.from_raw<[simd<f32, 8>; 8]>(t).write([c0, d0, c1, d1, c2, d2, c3, d3])
+}
+
+/// z = x * y for `el`-byte reals. `z` is m by n, contiguous and zeroed; `xi`, `xk`, `yk` and `yj`
+/// are byte strides, which may be negative.
+@export("frt_matmul") pub fn matmul(mut st: [u64], el: u64, z: u64, x: u64, xi: u64, xk: u64, y: u64, yk: u64, yj: u64, m: i64, inner: i64, n: i64) {
+    provide { C, std.Unsafe } {
+        if m > 0 && inner > 0 && n > 0 { product(mut st, el, z, x, xi, xk, y, yk, yj, m.to_u64(), inner.to_u64(), n.to_u64()) }
+    }
+}
+@overflow(wrap)
+priv fn product(mut st: [u64], el: u64, z: u64, x: u64, xi: u64, xk: u64, y: u64, yk: u64, yj: u64, m: u64, inner: u64, n: u64) needs { C, std.Unsafe } {
+    let mr = ROW / el
+    let rows = if m < MC { (m + mr - 1) / mr * mr } else { MC }
+    // The tile, four packed columns of y and the packed panel of x, aligned for the vectors.
+    let t = (tmp_(mut st, (4 * ROW + 32 * KC + 32 + rows * el * (if inner < KC { inner } else { KC })).to_i64()) + 31) & 0xffffffffffffffe0
+    let four = t + 4 * ROW
+    let panel = four + 32 * KC
+    for kb in 0..(inner + KC - 1) / KC {
+        let k0 = kb * KC
+        let kn = if inner - k0 < KC { inner - k0 } else { KC }
+        for ib in 0..(m + MC - 1) / MC {
+            let i0 = ib * MC
+            let mn = if m - i0 < MC { m - i0 } else { MC }
+            for s in 0..(mn + mr - 1) / mr {
+                let i = s * mr
+                let r = if mn - i < mr { mn - i } else { mr }
+                let from = x + (i0 + i) * xi + k0 * xk
+                let to = panel + i * el * kn
+                // Rows past the end only feed lanes that are never copied back.
+                if r < mr { let _ = C.memset(to, 0, kn * ROW) }
+                for k in 0..kn { copy(to + k * ROW, from + k * xk, xi, r, el) }
+            }
+            for jb in 0..(n + 3) / 4 {
+                let j = jb * 4
+                let cols = if n - j < 4 { n - j } else { 4 }
+                // Past the last column the first one again, whose result is never copied back.
+                for c in 0..4u64 {
+                    let from = y + k0 * yk + (j + (if c < cols { c } else { 0 })) * yj
+                    for k in 0..kn { copy(four + (k * 4 + c) * el, from + k * yk, el, 1, el) }
+                }
+                for s in 0..(mn + mr - 1) / mr {
+                    let i = s * mr
+                    let r = if mn - i < mr { mn - i } else { mr }
+                    let to = z + (j * m + i0 + i) * el
+                    for c in 0..cols { copy(t + c * ROW, to + c * m * el, el, r, el) }
+                    if el == 8 { tile8(t, panel + i * el * kn, four, kn) } else { tile4(t, panel + i * el * kn, four, kn) }
+                    for c in 0..cols { copy(to + c * m * el, t + c * ROW, el, r, el) }
+                }
+            }
+        }
+    }
+}

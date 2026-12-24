@@ -421,7 +421,7 @@ fn store_all(a: Ast, mut g: Gen, d: D, r: u32, mask: Option<Arr>) fails { Bad } 
 
 fn Gen.heap(mut g: Gen, ty: Ty, n: str) -> str {
     let m = g.add(n, "1")
-    if ty.b == .Der { g.op("call ptr @calloc(i64 1, i64 $m)") } else { g.op("call ptr @malloc(i64 $m)") }
+    if ty.b == .Der { g.op("call ptr @calloc(i64 1, i64 $m)") } else { g.op("call ptr @heap(i64 $m)") }
 }
 
 /// Assignment to an allocatable, (re)allocating it when needed. Array sources are already prepared.

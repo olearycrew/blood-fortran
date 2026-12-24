@@ -7,7 +7,7 @@ extern service C {
     fn strtod(s: u64, end: u64) -> f64 = "strtod"
     fn fwrite(p: u64, sz: u64, n: u64, f: u64) -> u64 = "fwrite"
     fn fflush(f: u64) -> i32 = "fflush"
-    fn getc(f: u64) -> i32 = "getc"
+    fn getdelim(@ptr mut line: [u64], @ptr mut cap: [u64], delim: i32, f: u64) -> i64 = "getdelim"
     fn fopen(name: u64, mode: std.ffi.CStr) -> u64 = "fopen"
     fn fclose(f: u64) -> i32 = "fclose"
     fn rewind(f: u64) = "rewind"
@@ -433,19 +433,17 @@ priv fn next_record(mut st: [u64]) needs { C, std.Unsafe } {
         st[ICNT] -= 1
         return
     }
-    let any = false
-    loop {
-        let c = C.getc(st[FILE])
-        if c < 0 {
-            if !any { fail_io(mut st, -1, "End of file") }
-            return
-        }
-        any = true
-        if c == 10 { return }
-        reserve(mut st, st[LEN] + 2)
-        poke(st[REC] + st[LEN], c.to_u8())
-        st[LEN] += 1
+    let line: [u64; 1] = [st[REC]]
+    let cap: [u64; 1] = [st[CAP]]
+    let n = C.getdelim(mut line, mut cap, 10, st[FILE])
+    st[REC] = line[0]
+    st[CAP] = cap[0]
+    if n <= 0 {
+        fail_io(mut st, -1, "End of file")
+        return
     }
+    let len = n.to_u64()
+    st[LEN] = if peek(st[REC] + len - 1) == 10 { len - 1 } else { len }
 }
 
 // ---------------------------------------------------------------- transfer setup

@@ -332,13 +332,20 @@ priv fn put_raw(mut st: [u64], p: u64, n: u64) needs { C, std.Unsafe } {
 priv fn rch(st: [u64]) -> u8 needs { std.Unsafe } { if st[POS] < st[LEN] { peek(st[REC] + st[POS]) } else { 10 } }
 priv fn is_sep(c: u8) -> bool { c == ' ' || c == ',' || c == '/' || c == 10 || c == 13 || c == 9 || c == ';' }
 
-/// Collects the next field's bytes. Returns false when the item keeps its value.
-priv fn token(mut st: [u64], mut t: Vec<u8>, text: bool) -> bool needs { C, std.Unsafe } {
+/// Moves on to the next item. Returns false when nothing is left to read for it.
+priv fn next_item(mut st: [u64]) -> bool needs { C, std.Unsafe } {
     if st[STAT] != 0 || st[DONE] == 1 { return false }
     st[ITEM] += 1
+    if st[FMTD] == 1 { next_edit(mut st, true, true) }
+    st[STAT] == 0
+}
+
+/// Collects the next field's bytes. Returns false when the item keeps its value.
+priv fn token(mut st: [u64], mut t: Vec<u8>, text: bool) -> bool needs { C, std.Unsafe } {
+    next_item(mut st) && item_text(mut st, mut t, text)
+}
+priv fn item_text(mut st: [u64], mut t: Vec<u8>, text: bool) -> bool needs { C, std.Unsafe } {
     if st[FMTD] == 1 {
-        next_edit(mut st, true, true)
-        if st[STAT] != 0 { return false }
         let w = st[EW]
         for _ in 0..(if w == NONE { if st[LEN] > st[POS] { st[LEN] - st[POS] } else { 0 } } else { w }) {
             if st[POS] < st[LEN] { t.push(rch(st)) }
@@ -437,10 +444,40 @@ priv fn get_bits(mut st: [u64], t: Vec<u8>, p: u64, k: i32) needs { C, std.Unsaf
     for b in 0..k.to_u64() { poke(p + b, ((u >> (b * 8)) & 255).to_u8()) }
 }
 
+/// Reads a plain decimal field straight from the record. Returns false, having read nothing, for
+/// anything else: other edits, bad characters and values that might not fit.
+priv fn plain_int(mut st: [u64], p: u64, k: i32) -> bool needs { std.Unsafe } {
+    let w = st[EW]
+    let at = st[POS]
+    let ec: u8 = st[EC].to_u8()
+    if st[FMTD] != 1 || ec != 'i' || w > 18 { return false }
+    let end = if at + w < st[LEN] { at + w } else if at < st[LEN] { st[LEN] } else { at }
+    let v: i64 = 0
+    let sign: u8 = 0
+    let digits = false
+    for i in at..end {
+        let c = peek(st[REC] + i)
+        if c >= '0' && c <= '9' {
+            v = v * 10 + (c - '0').to_i64()
+            digits = true
+        } else if (c == '-' || c == '+') && !digits && sign == 0 { sign = c } else if c != ' ' { return false }
+    }
+    let max: i64 = match k { 1 => 127, 2 => 32767, 4 => 2147483647, _ => 9223372036854775807 }
+    if v > max || (sign != 0 && !digits) { return false }
+    if sign == '-' { v = 0 - v }
+    put_int(p, k, v)
+    st[POS] = at + w
+    true
+}
+priv fn put_int(p: u64, k: i32, v: i64) needs { std.Unsafe } {
+    for b in 0..k.to_u64() { poke(p + b, ((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+}
+
 @export("frt_rint") pub fn rint(mut st: [u64], p: u64, k: i32) {
     provide { C, std.Unsafe } {
+        if !next_item(mut st) || plain_int(mut st, p, k) { return }
         let t: Vec<u8> = []
-        if !token(mut st, mut t, false) { return }
+        if !item_text(mut st, mut t, false) { return }
         let s = squeeze(t)
         let ec: u8 = st[EC].to_u8()
         if st[FMTD] == 1 && (ec == 'z' || ec == 'o' || ec == 'b') {
@@ -467,7 +504,7 @@ priv fn get_bits(mut st: [u64], t: Vec<u8>, p: u64, k: i32) needs { C, std.Unsaf
             v = v * 10 + d
         }
         if i == 1 && s[0] == '-' { v = 0 - v }
-        for b in 0..k.to_u64() { poke(p + b, ((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+        put_int(p, k, v)
     }
 }
 

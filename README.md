@@ -7,8 +7,8 @@ A Fortran compiler written in [Blood](https://github.com/anomalyco/blood). It co
 
 ## Build
 
-You need x86-64 Linux, Blood 0.0.21 and Clang 16 or later (Blood and `bfc` both link with it).
-`gfortran` is only needed for the tests. On Ubuntu 24.04:
+You need x86-64 Linux, Blood 0.0.21, Clang 16 or later and GNU binutils. `bfc` compiles with Clang
+and links with `cc` when there is one, which starts faster. `gfortran` is only needed for the tests. On Ubuntu 24.04:
 
 ```sh
 sudo apt-get install clang gfortran
@@ -93,7 +93,7 @@ These are accepted, with a catch:
 
 `./test.sh` compiles each program in `tests/` and `examples/` with `bfc` and gfortran and requires the
 same output and exit status. Each file in `tests/bad/` must be refused by both compilers, with a
-position from `bfc`, exit status 1 and no executable. Result: 98 of 98 (gfortran 13.3, Clang 18.1).
+position from `bfc`, exit status 1 and no executable. Result: 100 of 100 (gfortran 13.3, Clang 18.1).
 
 GCC's own test suite was used as an outside check. It is not included here because it is GPL.
 
