@@ -123,3 +123,7 @@ gigabyte of LLVM IR.
 
 **Broken input.** 6000 random mutations of the test programs: 5517 refused with a position, 483 still
 valid enough to compile, no crash or hang. An earlier 6000 found one crash, since fixed.
+
+## License
+
+[MIT](LICENSE)
