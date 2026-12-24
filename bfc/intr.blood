@@ -1114,6 +1114,28 @@ fn matmul(a: Ast, mut g: Gen, e: u32, t: Ty) -> Arr fails { Bad } {
     if ym { ext.push(y.ext[1].clone()) }
     let z = new_arr(mut g, t, "${size_of(g, t)}", ext)
     g.zero(z.base, g.mul(product(mut g, z), z.el))
+    // Real matrices go to the runtime's blocked kernel unless they are too small to repay the call.
+    // With constant extents the optimizer does well on the loops up to a much larger size.
+    let done = ""
+    if xm && ym && t.b == .Real && x.ty == t && y.ty == t {
+        let work = g.mul(g.mul(ext[0], inner), ext[1])
+        let known = lit(work)
+        if known is .Some(w) && w <= 262144 { } else {
+            let small = g.lab("mm")
+            if known is .None {
+                let call = g.lab("mm")
+                done = g.lab("mm")
+                g.cbr(g.op("icmp sgt i64 $work, 1728"), call, small)
+                g.place(call)
+            }
+            g.f.used = true // for the kernel's own storage
+            g.need("declare void @frt_matmul(ptr, i64, i64, ptr, ptr, i64, i64, ptr, i64, i64, i64, i64, i64)")
+            g.ln("call void @frt_matmul($ST, i64 ${z.el}, ptr ${z.base}, ptr ${x.base}, i64 ${x.st[0]}, i64 ${x.st[1]}, ptr ${y.base}, i64 ${y.st[0]}, i64 ${y.st[1]}, i64 ${ext[0]}, i64 $inner, i64 ${ext[1]})")
+            if done == "" { return z }
+            g.br(done)
+            g.place(small)
+        }
+    }
     // Column-major order: j (columns of the result), then k, then i.
     let jx: Vec<str> = if ym { g.open_loops([y.ext[1].clone()]) } else { [] }
     let kx = g.open_loops([inner])
@@ -1138,5 +1160,6 @@ fn matmul(a: Ast, mut g: Gen, e: u32, t: Ty) -> Arr fails { Bad } {
     let s = match t.b { .Int => g.op("add ${lt(t)} $o, $m"), .Real => g.op("fadd ${lt(t)} $o, $m"), _ => g.cpx_op("+", t, o, m) }
     g.store(t, zp, "0", Val { ty: t, v: s })
     g.close_loops(1 + ixs.len() + jx.len())
+    if done != "" { g.place(done) }
     z
 }

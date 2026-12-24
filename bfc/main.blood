@@ -58,7 +58,28 @@ declare i32 @frt_argc(ptr, i64)
 declare i64 @frt_arg(ptr, i64, i32, ptr, i64)
 declare noalias ptr @malloc(i64)
 declare noalias ptr @calloc(i64, i64)
+declare noalias ptr @memalign(i64, i64)
 declare void @free(ptr)
+
+; Storage for allocatables. malloc puts every large block at the same offset within its page, where
+; a(i,j) and b(i,j) share their low address bits and the processor mistakes loads of one for the
+; stores just made to the other. Taking turns at the alignment gives neighbours different offsets.
+@hue = internal global i64 128
+define internal noalias ptr @heap(i64 %n) {
+  %small = icmp ult i64 %n, 131072
+  br i1 %small, label %plain, label %shifted
+plain:
+  %p = call ptr @malloc(i64 %n)
+  ret ptr %p
+shifted:
+  %h = load i64, ptr @hue
+  %twice = shl i64 %h, 1
+  %last = icmp eq i64 %h, 2048
+  %next = select i1 %last, i64 128, i64 %twice
+  store i64 %next, ptr @hue
+  %q = call ptr @memalign(i64 %h, i64 %n)
+  ret ptr %q
+}
 
 define internal i64 @ipow(i64 %b, i64 %n) {
 entry:
@@ -302,11 +323,25 @@ fn drive() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let me = std.sys.Process.self_path()?
     let lib = std.path.join(std.path.parent(me) ?? ".", "libfrt.a")
     let cc = std.sys.Env.var("BFC_CC") ?? "clang"
+    // Compiling is clang's only job here, so it runs in one process: loading LLVM takes longer than
+    // most links. The system's cc links; clang does when there is none or it fails.
+    let obj = "$out.bfc.o"
     let cmd = std.sys.command(cc)
-    cmd.args = [opt, "-Wno-override-module", "-o", out.clone(), ll.clone(), lib, "-lm", "-lpthread", "-ldl"]
+    cmd.args = [opt, "-Wno-override-module", "-c", "-o", obj.clone(), ll.clone()]
     let r = std.sys.Process.run_status(cmd)?
     std.sys.Fs.remove(ll)?
-    if r.status is .Code(code) && code == 0 { return 0 }
+    if r.status is .Code(code) && code == 0 {
+        let linked = false
+        for ld in ["cc", cc.clone()] {
+            cmd = std.sys.command(ld)
+            cmd.args = ["-o", out.clone(), obj.clone(), lib.clone(), "-lm", "-lpthread", "-ldl"]
+            r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => continue }
+            linked = r.status is .Code(done) && done == 0
+            if linked { break }
+        }
+        std.sys.Fs.remove(obj)?
+        if linked { return 0 }
+    }
     std.sys.Stdio.eprintln("bfc: error: $cc failed\n${r.stderr}")
     3
 }
